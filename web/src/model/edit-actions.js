@@ -1,7 +1,7 @@
 import api, { readLastModified } from '../api';
 import { buffersForProject, sortBuffersByHierarchyDepth, resourceBasename } from './buffer-project';
 import { listModifiedBuffers } from './buffer-storage';
-import { nodeForResource } from './listing';
+import { nodeForResource, nodeIsDir } from './listing';
 
 export const ROOT_LIST_REQUEST = 'ROOT_LIST_REQUEST';
 export const ROOT_LIST_SUCCESS = 'ROOT_LIST_SUCCESS';
@@ -47,6 +47,7 @@ export const TOOL_INVOKE = 'TOOL_INVOKE';
 export const EXPLORER_TOGGLE_NODE = 'EXPLORER_TOGGLE_NODE';
 export const EXPLORER_ACTIVE_NODE = 'EXPLORER_ACTIVE_NODE';
 export const EXPLORER_REVEAL_NODE_BY_URL = 'EXPLORER_REVEAL_NODE_BY_URL';
+export const EXPLORER_EXPAND_URLS = 'EXPLORER_EXPAND_URLS';
 
 //
 // sync actions
@@ -200,6 +201,11 @@ export const explorerRevealNodeByURL = (url) => ({
   url,
 });
 
+export const explorerExpandUrls = (urls) => ({
+  type: EXPLORER_EXPAND_URLS,
+  urls,
+});
+
 //
 // async actions
 //
@@ -271,9 +277,19 @@ export const bufferCheckStale = (resource) => (dispatch, getState) => {
     .catch(() => false);
 };
 
+const directoryReadInflight = new Map();
+
 export const directoryRead = (resource) => (dispatch) => {
+  if (!resource) {
+    return Promise.resolve(null);
+  }
+  const existing = directoryReadInflight.get(resource);
+  if (existing) {
+    return existing;
+  }
+
   dispatch(directoryReadRequest(resource));
-  return fetch(resource)
+  const request = fetch(resource)
     .then((response) => {
       if (response.ok) {
         return response.json().then((data) => {
@@ -285,16 +301,23 @@ export const directoryRead = (resource) => (dispatch) => {
     })
     .catch((error) => {
       dispatch(directoryReadFailure(resource, error));
+    })
+    .finally(() => {
+      directoryReadInflight.delete(resource);
     });
+
+  directoryReadInflight.set(resource, request);
+  return request;
 };
 
-// This is async because nested directories don't
-// like opening until their parents have loaded
-export const directoryReadRecursive = (resource) => async (dispatch) => {
+// Load ancestor directories for a resource, then expand them in one update so
+// the explorer does not flash empty open folders while children arrive.
+export const directoryReadRecursive = (resource) => async (dispatch, getState) => {
   if (!resource) {
     return;
   }
 
+  const toExpand = [];
   await resource.split('/').reduce(async (asyncUrl, asyncPart) => {
     const url = await asyncUrl;
     const name = await asyncPart;
@@ -305,38 +328,64 @@ export const directoryReadRecursive = (resource) => async (dispatch) => {
       return `${url}/${name}`;
     }
 
-    const node = {
-      name,
-      url,
-      children: [],
-      activeBuffer: false,
-      activeNode: false,
-      toggled: false,
-    };
-
-    dispatch(explorerToggleNode(node, true));
-    await dispatch(directoryRead(node.url));
+    toExpand.push(url);
+    // Never re-fetch top-level roots (e.g. dust): that replaces section nodes and
+    // drops already-loaded nested listings. rootList already materialized them.
+    const roots = getState().edit.rootNodes;
+    const isTopLevelRoot = roots.some((n) => n.get('url') === url);
+    if (!isTopLevelRoot) {
+      const node = nodeForResource(roots, url);
+      const childUrl = `${url}/${name}`;
+      const hasNextSegment =
+        node &&
+        nodeIsDir(node) &&
+        node.get('children') &&
+        node
+          .get('children')
+          .some((child) => child.get('url') === childUrl || child.get('name') === name);
+      // Switching between already-listed siblings must not refetch the parent;
+      // replacing children is what made neighbors vanish from the tree.
+      if (!hasNextSegment) {
+        await dispatch(directoryRead(url));
+      }
+    }
     return `${url}/${name}`;
-  });
+  }, Promise.resolve(''));
+
+  if (toExpand.length > 0) {
+    dispatch(explorerExpandUrls(toExpand));
+  }
 };
 
 let modifiedBuffersRehydrated = false;
 
-// Restore modified buffers from localStorage, expand their ancestors in the
-// explorer, and refresh non-virtual files from the server for mtime/stale.
-export const rehydrateModifiedBuffers = () => async (dispatch) => {
+// Restore modified buffers from localStorage, expand their ancestors (and the
+// active URL resource) once, and refresh non-virtual files for mtime/stale.
+export const rehydrateModifiedBuffers = () => async (dispatch, getState) => {
   if (modifiedBuffersRehydrated) {
     return;
   }
   modifiedBuffersRehydrated = true;
 
   const entries = listModifiedBuffers();
+  const revealResources = new Set(entries.map((entry) => entry.resource));
+  const activeBuffer = getState().edit.activeBuffer;
+  if (activeBuffer) {
+    revealResources.add(activeBuffer);
+  }
+
   for (const entry of entries) {
     // Install the buffer first so DIRECTORY_READ_SUCCESS can re-attach the
     // virtual node after ancestor refreshes replace nested listing nodes.
     dispatch(bufferRehydrate(entry.resource, entry));
-    // eslint-disable-next-line no-await-in-loop
-    await dispatch(directoryReadRecursive(entry.resource));
+  }
+
+  // Load/expand each path; directoryRead dedupes overlapping ancestors.
+  await Promise.all(
+    Array.from(revealResources).map((resource) => dispatch(directoryReadRecursive(resource))),
+  );
+
+  for (const entry of entries) {
     // Final placement once parents are loaded (and relocate if needed).
     dispatch(bufferRehydrate(entry.resource, entry));
     if (!entry.virtual) {

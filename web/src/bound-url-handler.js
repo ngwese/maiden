@@ -2,6 +2,7 @@ import { Component } from 'react';
 import { connect } from 'react-redux';
 import { bufferSelect, directoryReadRecursive } from './model/edit-actions';
 import { isEditPath, pathToResource } from './url-utils';
+import { USER_DATA_PATH } from './constants';
 
 // This might be better as a hook (not much of a class),
 // but they are only supported in react-redux ^7.1
@@ -26,14 +27,14 @@ class UrlHandler extends Component {
     }
 
     const resource = pathToResource(pathname);
-
-    // Only expand tree on initial page load
-    if (!this._loadedPath) {
-      this.props.directoryReadRecursive(resource);
-    }
     this.props.bufferSelect(resource);
 
-    // Now the path will always be set
+    // Before the dust root exists, startup rehydrate expands activeBuffer after
+    // rootList — avoids a parallel tree walk that flashes the explorer.
+    if (this.props.hasDustRoot) {
+      this.props.directoryReadRecursive(resource);
+    }
+
     this._loadedPath = pathname;
   }
 
@@ -46,6 +47,7 @@ const mapStateToProps = (state) => {
   const { hash } = state.router.location;
   return {
     pathname: hash && hash[0] === '#' ? hash.substring(1) : '',
+    hasDustRoot: state.edit.rootNodes.some((n) => n.get('name') === USER_DATA_PATH),
   };
 };
 
@@ -53,7 +55,7 @@ const mapDispatchToProps = (dispatch) => ({
   bufferSelect: (resource) => {
     dispatch(bufferSelect(resource));
   },
-  directoryReadRecursive: async (resource) => {
+  directoryReadRecursive: (resource) => {
     dispatch(directoryReadRecursive(resource));
   },
 });

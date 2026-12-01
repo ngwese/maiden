@@ -38,6 +38,7 @@ import {
   EXPLORER_ACTIVE_NODE,
   EXPLORER_TOGGLE_NODE,
   EXPLORER_REVEAL_NODE_BY_URL,
+  EXPLORER_EXPAND_URLS,
   scriptNew,
 } from './edit-actions';
 
@@ -593,6 +594,17 @@ const edit = (state = initialEditState, action) => {
 
     case EXPLORER_REVEAL_NODE_BY_URL:
       return { ...state, expandedNodes: state.expandedNodes.add(action.url) };
+
+    case EXPLORER_EXPAND_URLS: {
+      const urls = action.urls || [];
+      if (urls.length === 0) {
+        return state;
+      }
+      return {
+        ...state,
+        expandedNodes: state.expandedNodes.union(urls),
+      };
+    }
 
     default:
       return state;

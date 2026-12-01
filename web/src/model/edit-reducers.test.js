@@ -14,6 +14,7 @@ import {
   RESOURCE_RENAME_SUCCESS,
   RESOURCE_DELETE_SUCCESS,
   DIRECTORY_READ_SUCCESS,
+  EXPLORER_EXPAND_URLS,
 } from './edit-actions';
 import { loadModifiedBuffer, saveModifiedBuffer } from './buffer-storage';
 
@@ -26,6 +27,16 @@ it('initial state should have empty list', () => {
   expect(state.rootNodes).toEqual(new List());
   expect(state.buffers).toEqual(new Map());
   expect(state.expandedNodes).toEqual(new Set());
+});
+
+it('EXPLORER_EXPAND_URLS unions urls into expandedNodes in one update', () => {
+  let state = scripts(undefined, { type: '@@INIT' });
+  state = scripts(state, {
+    type: EXPLORER_EXPAND_URLS,
+    urls: ['/api/v1/dust', '/api/v1/dust/code'],
+  });
+  expect(state.expandedNodes.has('/api/v1/dust')).toBe(true);
+  expect(state.expandedNodes.has('/api/v1/dust/code')).toBe(true);
 });
 
 it('BUFFER_READ_SUCCESS stores lastModified and clears stale flags', () => {
