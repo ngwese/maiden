@@ -130,9 +130,7 @@
 }
 
 .dirty {
-  /* color: red; */
   color: var(--critical-medium-default);
-  font-style: italic;
 }
 
 .active-buffer {

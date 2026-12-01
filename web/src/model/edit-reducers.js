@@ -29,6 +29,10 @@ import {
   BUFFER_MARK_STALE,
   BUFFER_DISMISS_STALE,
   BUFFER_CLEAR_STALE,
+  TAB_PIN,
+  TAB_CLOSE,
+  BUFFER_DISCARD,
+  PLAY_SCRIPT_SELECT,
   SCRIPT_NEW,
   RESOURCE_DELETE_SUCCESS,
   SCRIPT_DUPLICATE,
@@ -41,6 +45,13 @@ import {
   EXPLORER_EXPAND_URLS,
   scriptNew,
 } from './edit-actions';
+import {
+  openOrReplaceTab,
+  pinTab,
+  closeTab,
+  removeTabResource,
+  rewriteTabsBelow,
+} from './edit-tabs';
 
 import { bufferIsEditable } from './edit-helpers';
 import {
@@ -163,10 +174,12 @@ const handleScriptNew = (action, state) => {
 
   persistBufferRecovery(newResource, newBuffer, newName);
 
+  const opened = openOrReplaceTab(state.tabs, newResource);
   return {
     ...state,
     rootNodes: newRootNodes,
-    activeBuffer: newResource,
+    tabs: opened.tabs,
+    activeBuffer: opened.activeBuffer,
     activeNode: newResource,
     buffers: state.buffers.set(newResource, newBuffer),
   };
@@ -263,14 +276,15 @@ const handleResourceDeleteSuccess = (action, state) => {
   console.log('in handleResourceDelete()', action);
   const childPath = keyPathForResource(state.rootNodes, action.resource);
   const newRootNodes = state.rootNodes.removeIn(childPath);
-  const newActiveBuffer = state.activeBuffer === action.resource ? undefined : state.activeBuffer;
+  const closed = removeTabResource(state.tabs, action.resource, state.activeBuffer);
 
   clearModifiedBuffer(action.resource);
 
   return {
     ...state,
     rootNodes: newRootNodes,
-    activeBuffer: newActiveBuffer,
+    tabs: closed.tabs,
+    activeBuffer: closed.activeBuffer,
     buffers: state.buffers.delete(action.resource),
   };
 };
@@ -347,6 +361,8 @@ const handleResourceRenameSuccess = (action, state) => {
     activeBuffer = rewriteResourceBelow(activeBuffer, action.resource, newResource);
   }
 
+  const tabs = rewriteTabsBelow(state.tabs, action.resource, newResource);
+
   const expandedNodes = rewriteExpandedNodesBelow(
     state.expandedNodes,
     action.resource,
@@ -358,6 +374,7 @@ const handleResourceRenameSuccess = (action, state) => {
   return {
     ...state,
     activeBuffer,
+    tabs,
     rootNodes,
     buffers,
     expandedNodes,
@@ -423,6 +440,8 @@ const handleBufferRehydrate = (action, state) => {
 
 const initialEditState = {
   activeBuffer: undefined,
+  tabs: new List(),
+  playScripts: new Map(),
   rootNodes: new List(),
   buffers: new Map(),
   activeNode: undefined,
@@ -558,8 +577,70 @@ const edit = (state = initialEditState, action) => {
       };
     }
 
-    case BUFFER_SELECT:
-      return { ...state, activeBuffer: action.resource };
+    case BUFFER_SELECT: {
+      const opened = openOrReplaceTab(state.tabs, action.resource);
+      return {
+        ...state,
+        tabs: opened.tabs,
+        activeBuffer: opened.activeBuffer,
+      };
+    }
+
+    case TAB_PIN:
+      return {
+        ...state,
+        tabs: pinTab(state.tabs, action.resource),
+      };
+
+    case TAB_CLOSE: {
+      const closed = closeTab(state.tabs, action.resource, state.activeBuffer);
+      return {
+        ...state,
+        tabs: closed.tabs,
+        activeBuffer: closed.activeBuffer,
+        // Keep explorer selection aligned when the closed tab was the active node.
+        activeNode:
+          state.activeNode === action.resource ? closed.activeBuffer : state.activeNode,
+      };
+    }
+
+    case BUFFER_DISCARD: {
+      const resource = action.resource;
+      const buffer = state.buffers.get(resource);
+      clearModifiedBuffer(resource);
+      const closed = closeTab(state.tabs, resource, state.activeBuffer);
+      let { rootNodes } = state;
+      if (buffer && buffer.get('virtual')) {
+        const childPath = keyPathForResource(rootNodes, resource);
+        if (childPath) {
+          rootNodes = rootNodes.removeIn(childPath);
+        }
+      }
+      return {
+        ...state,
+        rootNodes,
+        tabs: closed.tabs,
+        activeBuffer: closed.activeBuffer,
+        activeNode: state.activeNode === resource ? closed.activeBuffer : state.activeNode,
+        buffers: state.buffers.delete(resource),
+      };
+    }
+
+    case PLAY_SCRIPT_SELECT: {
+      if (!action.project) {
+        return state;
+      }
+      if (!action.resource) {
+        return {
+          ...state,
+          playScripts: state.playScripts.delete(action.project),
+        };
+      }
+      return {
+        ...state,
+        playScripts: state.playScripts.set(action.project, action.resource),
+      };
+    }
 
     case BUFFER_CHANGE:
       return handleBufferChange(action, state);

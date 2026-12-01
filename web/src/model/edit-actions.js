@@ -19,6 +19,11 @@ export const BUFFER_CHANGE = 'BUFFER_CHANGE';
 export const BUFFER_SELECT = 'BUFFER_SELECT';
 export const BUFFER_REHYDRATE = 'BUFFER_REHYDRATE';
 
+export const TAB_PIN = 'TAB_PIN';
+export const TAB_CLOSE = 'TAB_CLOSE';
+export const BUFFER_DISCARD = 'BUFFER_DISCARD';
+export const PLAY_SCRIPT_SELECT = 'PLAY_SCRIPT_SELECT';
+
 export const BUFFER_SAVE_REQUEST = 'BUFFER_SAVE_REQUEST';
 export const BUFFER_SAVE_SUCCESS = 'BUFFER_SAVE_SUCCESS';
 export const BUFFER_SAVE_FAILURE = 'BUFFER_SAVE_FAILURE';
@@ -117,6 +122,18 @@ export const bufferClearStale = (resource) => ({ type: BUFFER_CLEAR_STALE, resou
 export const bufferChange = (resource, value) => ({ type: BUFFER_CHANGE, resource, value });
 
 export const bufferSelect = (resource) => ({ type: BUFFER_SELECT, resource });
+
+export const tabPin = (resource) => ({ type: TAB_PIN, resource });
+
+export const tabClose = (resource) => ({ type: TAB_CLOSE, resource });
+
+export const bufferDiscard = (resource) => ({ type: BUFFER_DISCARD, resource });
+
+export const playScriptSelect = (project, resource) => ({
+  type: PLAY_SCRIPT_SELECT,
+  project,
+  resource,
+});
 
 export const bufferRehydrate = (resource, payload) => ({
   type: BUFFER_REHYDRATE,
@@ -440,7 +457,10 @@ export const bufferSave =
 // Save all text buffers for a project deepest-first; stop on conflict or failure.
 export const saveProjectBuffers = (project) => async (dispatch, getState) => {
   const projectBuffers = buffersForProject(getState().edit.buffers, project);
-  const textBuffers = projectBuffers.filter((buffer) => typeof buffer.get('value') === 'string');
+  const textBuffers = projectBuffers.filter(
+    (buffer) =>
+      typeof buffer.get('value') === 'string' && buffer.get('modified'),
+  );
   const ordered = sortBuffersByHierarchyDepth(textBuffers);
   const results = [];
 

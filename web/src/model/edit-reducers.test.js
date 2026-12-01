@@ -10,6 +10,10 @@ import {
   BUFFER_DISMISS_STALE,
   BUFFER_CLEAR_STALE,
   BUFFER_CHANGE,
+  BUFFER_SELECT,
+  TAB_PIN,
+  TAB_CLOSE,
+  BUFFER_DISCARD,
   SCRIPT_NEW,
   RESOURCE_RENAME_SUCCESS,
   RESOURCE_DELETE_SUCCESS,
@@ -26,7 +30,125 @@ it('initial state should have empty list', () => {
   const state = scripts(undefined, { type: '@@INIT' });
   expect(state.rootNodes).toEqual(new List());
   expect(state.buffers).toEqual(new Map());
+  expect(state.tabs).toEqual(new List());
   expect(state.expandedNodes).toEqual(new Set());
+});
+
+it('BUFFER_SELECT opens an ephemeral tab and replaces it on the next select', () => {
+  let state = scripts(undefined, { type: '@@INIT' });
+  state = scripts(state, { type: BUFFER_SELECT, resource: '/api/v1/dust/code/a.lua' });
+  expect(state.tabs.size).toBe(1);
+  expect(state.tabs.getIn([0, 'pinned'])).toBe(false);
+  expect(state.activeBuffer).toBe('/api/v1/dust/code/a.lua');
+
+  state = scripts(state, { type: BUFFER_SELECT, resource: '/api/v1/dust/code/b.lua' });
+  expect(state.tabs.size).toBe(1);
+  expect(state.tabs.getIn([0, 'resource'])).toBe('/api/v1/dust/code/b.lua');
+  expect(state.activeBuffer).toBe('/api/v1/dust/code/b.lua');
+});
+
+it('TAB_PIN and TAB_CLOSE keep the buffer map intact', () => {
+  const resource = '/api/v1/dust/code/a.lua';
+  let state = scripts(undefined, { type: '@@INIT' });
+  state = scripts(state, {
+    type: BUFFER_READ_SUCCESS,
+    resource,
+    value: 'print(1)',
+    contentType: 'text/plain',
+    lastModified: 'Sun, 06 Nov 1994 08:49:37 GMT',
+  });
+  state = scripts(state, { type: BUFFER_SELECT, resource });
+  state = scripts(state, { type: TAB_PIN, resource });
+  expect(state.tabs.getIn([0, 'pinned'])).toBe(true);
+
+  state = scripts(state, { type: TAB_CLOSE, resource });
+  expect(state.tabs.size).toBe(0);
+  expect(state.activeBuffer).toBeUndefined();
+  expect(state.buffers.has(resource)).toBe(true);
+});
+
+it('TAB_CLOSE moves explorer selection to the next active buffer', () => {
+  const closed = '/api/v1/dust/code/a.lua';
+  const remaining = '/api/v1/dust/code/b.lua';
+  let state = scripts(undefined, { type: '@@INIT' });
+  state = {
+    ...state,
+    tabs: new List([
+      new Map({ resource: closed, pinned: true }),
+      new Map({ resource: remaining, pinned: true }),
+    ]),
+    activeBuffer: closed,
+    activeNode: closed,
+  };
+
+  state = scripts(state, { type: TAB_CLOSE, resource: closed });
+  expect(state.activeBuffer).toBe(remaining);
+  expect(state.activeNode).toBe(remaining);
+});
+
+it('BUFFER_DISCARD reverts modified buffer and clears recovery', () => {
+  const resource = '/api/v1/dust/code/a.lua';
+  const remaining = '/api/v1/dust/code/b.lua';
+  saveModifiedBuffer(resource, { value: 'dirty', name: 'a.lua' });
+  let state = scripts(undefined, { type: '@@INIT' });
+  state = {
+    ...state,
+    tabs: new List([
+      new Map({ resource, pinned: true }),
+      new Map({ resource: remaining, pinned: true }),
+    ]),
+    activeBuffer: resource,
+    activeNode: resource,
+    buffers: new Map({
+      [resource]: new Map({ value: 'dirty', modified: true }),
+      [remaining]: new Map({ value: 'ok', modified: false }),
+    }),
+  };
+
+  state = scripts(state, { type: BUFFER_DISCARD, resource });
+  expect(state.buffers.has(resource)).toBe(false);
+  expect(state.tabs.size).toBe(1);
+  expect(state.activeBuffer).toBe(remaining);
+  expect(state.activeNode).toBe(remaining);
+  expect(loadModifiedBuffer(resource)).toBeNull();
+});
+
+it('BUFFER_DISCARD removes virtual explorer nodes', () => {
+  const resource = '/api/v1/dust/code/awake/draft.lua';
+  let state = scripts(undefined, { type: '@@INIT' });
+  state = {
+    ...state,
+    rootNodes: fromJS([
+      {
+        name: 'dust',
+        url: '/api/v1/dust',
+        children: [
+          {
+            name: 'code',
+            url: '/api/v1/dust/code',
+            children: [
+              {
+                name: 'awake',
+                url: '/api/v1/dust/code/awake',
+                children: [{ name: 'draft.lua', url: resource, virtual: true }],
+              },
+            ],
+          },
+        ],
+      },
+    ]),
+    tabs: new List([new Map({ resource, pinned: false })]),
+    activeBuffer: resource,
+    buffers: new Map({
+      [resource]: new Map({ value: '-- draft', modified: true, virtual: true }),
+    }),
+  };
+
+  state = scripts(state, { type: BUFFER_DISCARD, resource });
+  expect(state.buffers.has(resource)).toBe(false);
+  expect(state.tabs.size).toBe(0);
+  const awake = state.rootNodes.getIn([0, 'children', 0, 'children', 0, 'children']);
+  expect(awake.some((n) => n.get('url') === resource)).toBe(false);
 });
 
 it('EXPLORER_EXPAND_URLS unions urls into expandedNodes in one update', () => {

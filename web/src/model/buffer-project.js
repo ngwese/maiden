@@ -2,6 +2,7 @@ import { Map } from 'immutable';
 
 import { DUST_CODE_RESOURCE } from '../api';
 import parsePath from '../path-utils';
+import { nodeForResource, nodeIsDir } from './listing';
 
 // Split a resource URL into non-empty path segments.
 const pathSegments = (resource) =>
@@ -99,6 +100,66 @@ export const getDefaultRunnableResource = ({ project } = {}) => {
   }
   const encoded = encodeURIComponent(project);
   return `${DUST_CODE_RESOURCE}/${encoded}/${encoded}.lua`;
+};
+
+// True when resource is a .lua file directly under dust/code.
+export const isTopLevelCodeScript = (resource) => {
+  const path = String(resource || '');
+  if (!path.endsWith('.lua')) {
+    return false;
+  }
+  const segments = pathSegments(path);
+  const dustIndex = segments.findIndex(
+    (segment, index) => segment === 'dust' && segments[index + 1] === 'code',
+  );
+  if (dustIndex < 0) {
+    return false;
+  }
+  return segments.length - (dustIndex + 2) === 1;
+};
+
+// Direct .lua children of a project directory, sorted by name.
+export const listProjectRootLuaScripts = (rootNodes, project) => {
+  if (!project || !rootNodes) {
+    return [];
+  }
+  const projectDir = `${DUST_CODE_RESOURCE}/${encodeURIComponent(project)}`;
+  const node = nodeForResource(rootNodes, projectDir);
+  if (!node || !nodeIsDir(node)) {
+    return [];
+  }
+  return node
+    .get('children')
+    .filter((child) => !nodeIsDir(child) && String(child.get('name') || '').endsWith('.lua'))
+    .map((child) => ({ name: child.get('name'), resource: child.get('url') }))
+    .toArray()
+    .sort((a, b) => a.name.localeCompare(b.name));
+};
+
+// Among project-root scripts, the one whose basename matches the project dir.
+// Returns null when that match is absent (no silent fallback).
+export const heuristicDefaultPlayScript = (project, scripts) => {
+  if (!project || !scripts || scripts.length === 0) {
+    return null;
+  }
+  const expected = `${project}.lua`;
+  const match = scripts.find((script) => script.name === expected);
+  return match ? match.resource : null;
+};
+
+// Resolve which resource Play should run for the active editor context.
+export const resolvePlayResource = ({ activeBuffer, project, scripts, playScripts } = {}) => {
+  if (isTopLevelCodeScript(activeBuffer)) {
+    return activeBuffer;
+  }
+  if (!project) {
+    return null;
+  }
+  const override = playScripts && playScripts.get(project);
+  if (override && (scripts || []).some((script) => script.resource === override)) {
+    return override;
+  }
+  return heuristicDefaultPlayScript(project, scripts);
 };
 
 // True when resource is strictly under ancestor on a path-segment boundary.

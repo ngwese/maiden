@@ -16,6 +16,11 @@ import {
   bufferChange,
   bufferSelect,
   bufferDismissStale,
+  tabPin,
+  tabClose,
+  bufferDiscard,
+  playScriptSelect,
+  saveProjectBuffers,
   scriptNew,
   scriptDuplicate,
   resourceDelete,
@@ -84,11 +89,14 @@ const getActiveNode = createSelector(
 );
 
 const mapStateToProps = (state) => {
-  const { activeBuffer, buffers } = state.edit;
+  const { activeBuffer, buffers, tabs, playScripts, rootNodes } = state.edit;
   return {
     activeBuffer,
     activeNode: getActiveNode(state.edit),
     buffers,
+    tabs,
+    playScripts,
+    rootNodes,
     ui: state.ui,
     explorerData: getExplorerData(state.edit),
     collapsedCategories: state.ui.collapsedCategories,
@@ -130,6 +138,33 @@ const mapDispatchToProps = (dispatch) => ({
       dispatch(pushHistory(path));
     }
   },
+  tabPin: (resource) => {
+    dispatch(tabPin(resource));
+  },
+  tabClose: (resource) => {
+    dispatch((dispatchInner, getState) => {
+      dispatchInner(tabClose(resource));
+      const next = getState().edit.activeBuffer;
+      const path = next ? resourceToEditPath(next) : '#edit';
+      if (path) {
+        dispatchInner(pushHistory(path));
+      }
+    });
+  },
+  bufferDiscard: (resource) => {
+    dispatch((dispatchInner, getState) => {
+      dispatchInner(bufferDiscard(resource));
+      const next = getState().edit.activeBuffer;
+      const path = next ? resourceToEditPath(next) : '#edit';
+      if (path) {
+        dispatchInner(pushHistory(path));
+      }
+    });
+  },
+  playScriptSelect: (project, resource) => {
+    dispatch(playScriptSelect(project, resource));
+  },
+  saveProjectBuffers: (project) => dispatch(saveProjectBuffers(project)),
   bufferSave: (resource, code, completionCB = () => {}, options = {}) => {
     dispatch(bufferSave(resource, code, completionCB, options));
   },

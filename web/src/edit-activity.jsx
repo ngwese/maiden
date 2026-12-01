@@ -6,10 +6,17 @@ import ToolBar from './tool-bar';
 import IconButton from './icon-button';
 import ModalContent from './modal-content';
 import AudioListener from './audio-listener';
+import EditorTabBar, { EDITOR_TAB_BAR_HEIGHT } from './components/editor-tab-bar';
 import { ICONS } from './svg-icons';
 import { commandService } from './services';
 import OS from './utils';
 import { bufferIsEditable, bufferIsAudio } from './model/edit-helpers';
+import {
+  projectForResource,
+  listProjectRootLuaScripts,
+  resolvePlayResource,
+  isTopLevelCodeScript,
+} from './model/buffer-project';
 import ReplActivity from './bound-repl-activity';
 
 import './edit-activity.css';
@@ -185,7 +192,10 @@ class EditActivity extends Component {
     const sidebarWidth = this.getSidebarLayoutWidth();
     const toolbarWidth = this.state.toolbarWidth;
     const width = this.props.width - sidebarWidth - toolbarWidth - 1;
-    const height = this.getEditorHeight() - (bannerVisible ? STALE_BANNER_HEIGHT : 0);
+    const height =
+      this.getEditorHeight() -
+      EDITOR_TAB_BAR_HEIGHT -
+      (bannerVisible ? STALE_BANNER_HEIGHT : 0);
     return {
       width,
       height,
@@ -198,6 +208,184 @@ class EditActivity extends Component {
       height: this.getEditorHeight() - (bannerVisible ? STALE_BANNER_HEIGHT : 0),
     };
   }
+
+  getActiveProject = () => projectForResource(this.props.activeBuffer);
+
+  getPlayScripts = () => {
+    const project = this.getActiveProject();
+    if (!project || isTopLevelCodeScript(this.props.activeBuffer)) {
+      return [];
+    }
+    return listProjectRootLuaScripts(this.props.rootNodes, project);
+  };
+
+  getPlayResource = () =>
+    resolvePlayResource({
+      activeBuffer: this.props.activeBuffer,
+      project: this.getActiveProject(),
+      scripts: this.getPlayScripts(),
+      playScripts: this.props.playScripts,
+    });
+
+  handleTabSelect = (resource) => {
+    this.props.bufferSelect(resource);
+  };
+
+  handleTabPin = (resource) => {
+    this.props.tabPin(resource);
+  };
+
+  handleTabClose = (resource) => {
+    const buffer = this.props.buffers.get(resource);
+    if (!buffer || !buffer.get('modified')) {
+      this.props.tabClose(resource);
+      return;
+    }
+
+    const name = resourceBasename(resource);
+    this.props.showModal(
+      <ModalContent
+        message="Save changes?"
+        supporting={name}
+        buttonAction={(choice) => {
+          this.props.hideModal();
+          if (choice === 'ok') {
+            this.saveBufferThenClose(resource);
+          } else {
+            this.discardBufferThenClose(resource);
+          }
+        }}
+      />,
+    );
+  };
+
+  handlePlayScriptSelect = (resource) => {
+    const project = this.getActiveProject();
+    if (project) {
+      this.props.playScriptSelect(project, resource);
+    }
+  };
+
+  promptOverwrite = (resource, onConfirm) => {
+    const name = resourceBasename(resource);
+    this.props.showModal(
+      <ModalContent
+        message="File changed on device. Overwrite?"
+        supporting={name}
+        buttonAction={(choice) => {
+          this.props.hideModal();
+          if (choice === 'ok') {
+            onConfirm();
+          }
+        }}
+      />,
+    );
+  };
+
+  discardBufferThenClose = (resource) => {
+    if (this.editor && this.editor.disposeBuffer) {
+      this.editor.disposeBuffer(resource);
+    }
+    this.props.bufferDiscard(resource);
+  };
+
+  saveBufferThenClose = (resource, options = {}) => {
+    const buffer = this.props.buffers.get(resource);
+    const isActive = resource === this.props.activeBuffer;
+    let value;
+
+    if (isActive && this.editor && this.isText(buffer)) {
+      this.editor.bufferWillSave(resource);
+      value = this.editor.getValue();
+    } else {
+      value = buffer && buffer.get('value');
+    }
+
+    if (typeof value !== 'string') {
+      this.props.tabClose(resource);
+      return;
+    }
+
+    this.props.bufferSave(
+      resource,
+      value,
+      (result) => {
+        if (result && result.conflict) {
+          this.promptOverwrite(resource, () => {
+            this.saveBufferThenClose(resource, { force: true });
+          });
+          return;
+        }
+        if (result && result.ok) {
+          if (isActive && this.editor) {
+            this.editor.bufferWasSaved(resource);
+          }
+          this.props.tabClose(resource);
+        }
+      },
+      options,
+    );
+  };
+
+  saveActiveBuffer = (afterSave, options = {}) => {
+    const resource = this.props.activeBuffer;
+    const value = this.editor.getValue();
+    this.editor.bufferWillSave(resource);
+    this.props.bufferSave(
+      resource,
+      value,
+      (result) => {
+        if (result && result.conflict) {
+          this.promptOverwrite(resource, () => {
+            this.saveActiveBuffer(afterSave, { force: true });
+          });
+          return;
+        }
+        if (result && result.ok) {
+          this.editor.bufferWasSaved(resource);
+          if (afterSave) {
+            afterSave();
+          }
+        }
+      },
+      options,
+    );
+  };
+
+  runPlayScript = () => {
+    const playResource = this.getPlayResource();
+    if (playResource) {
+      this.props.scriptRun(playResource);
+    }
+  };
+
+  saveAllThenPlay = async () => {
+    const project = this.getActiveProject();
+    if (!project) {
+      this.runPlayScript();
+      return;
+    }
+    const results = await this.props.saveProjectBuffers(project);
+    const conflict = (results || []).find((result) => result.conflict);
+    if (conflict) {
+      this.promptOverwrite(conflict.resource, async () => {
+        await this.props.bufferSave(
+          conflict.resource,
+          this.props.buffers.get(conflict.resource).get('value'),
+          () => {
+            this.saveAllThenPlay();
+          },
+          { force: true },
+        );
+      });
+      return;
+    }
+    const failed = (results || []).find((result) => result.ok === false);
+    if (failed) {
+      return;
+    }
+    this.runPlayScript();
+  };
 
   replSize() {
     return {
@@ -250,41 +438,6 @@ class EditActivity extends Component {
 
   getActiveBuffer = () => this.props.buffers.get(this.props.activeBuffer);
 
-  saveActiveBuffer = (afterSave, options = {}) => {
-    const resource = this.props.activeBuffer;
-    const value = this.editor.getValue();
-    this.editor.bufferWillSave(resource);
-    this.props.bufferSave(
-      resource,
-      value,
-      (result) => {
-        if (result && result.conflict) {
-          const name = resourceBasename(resource);
-          this.props.showModal(
-            <ModalContent
-              message="File changed on device. Overwrite?"
-              supporting={name}
-              buttonAction={(choice) => {
-                this.props.hideModal();
-                if (choice === 'ok') {
-                  this.saveActiveBuffer(afterSave, { force: true });
-                }
-              }}
-            />,
-          );
-          return;
-        }
-        if (result && result.ok) {
-          this.editor.bufferWasSaved(resource);
-          if (afterSave) {
-            afterSave();
-          }
-        }
-      },
-      options,
-    );
-  };
-
   handleStaleRefresh = () => {
     const resource = this.props.activeBuffer;
     if (resource) {
@@ -308,6 +461,37 @@ class EditActivity extends Component {
       return;
     }
 
+    if (tool === 'play') {
+      const playResource = this.getPlayResource();
+      if (!playResource) {
+        return;
+      }
+      // Flush the active Monaco model into the store before any project save.
+      if (buffer && this.editor && this.isText(buffer)) {
+        this.props.bufferChange(resource, this.editor.getValue());
+      }
+      const saveAllOnPlay =
+        !this.props.editorOptions || this.props.editorOptions.saveAllOnPlay !== false;
+      if (saveAllOnPlay) {
+        this.saveAllThenPlay();
+        return;
+      }
+      if (buffer && buffer.get('modified')) {
+        this.saveActiveBuffer(() => {
+          this.runPlayScript();
+        });
+      } else if (buffer) {
+        Promise.resolve(this.props.bufferCheckStale(resource)).then((stale) => {
+          if (!stale) {
+            this.runPlayScript();
+          }
+        });
+      } else {
+        this.runPlayScript();
+      }
+      return;
+    }
+
     // remaining tools require a buffer
     if (!buffer) {
       return;
@@ -319,20 +503,6 @@ class EditActivity extends Component {
       } else {
         // Clean buffer: HEAD and surface the refresh banner if the device copy moved on.
         this.props.bufferCheckStale(resource);
-      }
-    } else if (tool === 'play') {
-      if (buffer.get('modified')) {
-        // Dirty buffer: conditional PUT, then run.
-        this.saveActiveBuffer(() => {
-          this.props.scriptRun(resource);
-        });
-      } else {
-        // Clean buffer: don't run a device script that differs from the editor view.
-        Promise.resolve(this.props.bufferCheckStale(resource)).then((stale) => {
-          if (!stale) {
-            this.props.scriptRun(resource);
-          }
-        });
       }
     } else {
       // fallthrough behavior
@@ -362,8 +532,16 @@ class EditActivity extends Component {
     const code = canEdit ? buffer.get('value') : '';
 
     const canListen = !bufferError && this.isAudio(buffer);
+    const playResource = this.getPlayResource();
+    const playScripts = this.getPlayScripts();
+    const activeProject = this.getActiveProject();
 
-    const enabledTools = tools.map((t) => ({ ...t, disabled: !(canEdit || t.alwaysEnable) }));
+    const enabledTools = tools.map((t) => {
+      if (t.name === 'play') {
+        return { ...t, disabled: !playResource };
+      }
+      return { ...t, disabled: !(canEdit || t.alwaysEnable) };
+    });
 
     // TODO (pq): move this somewhere more appropriate.
     commandService.registerCommand('toggle repl', () => this.props.replToggle());
@@ -385,26 +563,44 @@ class EditActivity extends Component {
       </div>
     ) : null;
 
+    const tabBar = (
+      <EditorTabBar
+        tabs={this.props.tabs}
+        activeBuffer={activeBuffer}
+        buffers={this.props.buffers}
+        project={activeProject}
+        scripts={playScripts}
+        selectedPlayResource={playResource}
+        onSelect={this.handleTabSelect}
+        onPin={this.handleTabPin}
+        onClose={this.handleTabClose}
+        onSelectPlayScript={this.handlePlayScriptSelect}
+      />
+    );
+
     // TODO: switch editor based on buffer content type
     const editor = (
       <div className="editor-pane-wrap">
         {staleBanner}
         <div className="editor-pane">
-          <Editor
-            className="editor-container"
-            ref={(component) => {
-              this.editor = component;
-            }}
-            {...this.editorSize(bannerVisible)}
-            bufferName={activeBuffer}
-            toolInvoke={this.handleToolInvoke}
-            editorOptions={this.props.editorOptions}
-            sidebarToggle={this.props.sidebarToggle}
-            value={code}
-            bufferChange={this.props.bufferChange}
-            editorConfig={this.props.editorConfig}
-            selectionEval={this.props.selectionEval}
-          />
+          <div className="editor-main">
+            {tabBar}
+            <Editor
+              className="editor-container"
+              ref={(component) => {
+                this.editor = component;
+              }}
+              {...this.editorSize(bannerVisible)}
+              bufferName={activeBuffer}
+              toolInvoke={this.handleToolInvoke}
+              editorOptions={this.props.editorOptions}
+              sidebarToggle={this.props.sidebarToggle}
+              value={code}
+              bufferChange={this.props.bufferChange}
+              editorConfig={this.props.editorConfig}
+              selectionEval={this.props.selectionEval}
+            />
+          </div>
           <EditTools
             className="edit-tools"
             {...this.editorToolsSize(bannerVisible)}
@@ -417,34 +613,46 @@ class EditActivity extends Component {
 
     const listener =
       buffer && canListen ? (
-        <div className="listener-pane">
-          <AudioListener key={activeBuffer} blob={buffer.get('value')} />
+        <div className="editor-pane-wrap">
+          {tabBar}
+          <div className="listener-pane">
+            <AudioListener key={activeBuffer} blob={buffer.get('value')} />
+          </div>
         </div>
       ) : null;
 
     const loading = (
-      <div className="spinner-pane">
-        <div className="spinner" />
+      <div className="editor-pane-wrap">
+        {tabBar}
+        <div className="spinner-pane">
+          <div className="spinner" />
+        </div>
       </div>
     );
 
     const landing = (
-      <div className="landing-pane">
-        <span className="message">new script</span>
-        <IconButton
-          action={() => this.props.editorScriptNew()}
-          tooltipMessage="new script"
-          tooltipPosition="bottom"
-          icon={ICONS.plus}
-          color="hsl(0, 0%, 59%)"
-          size="24"
-        />
+      <div className="editor-pane-wrap">
+        {tabBar}
+        <div className="landing-pane">
+          <span className="message">new script</span>
+          <IconButton
+            action={() => this.props.editorScriptNew()}
+            tooltipMessage="new script"
+            tooltipPosition="bottom"
+            icon={ICONS.plus}
+            color="hsl(0, 0%, 59%)"
+            size="24"
+          />
+        </div>
       </div>
     );
 
     const missing = (
-      <div className="landing-pane">
-        <span className="message">{bufferError || 'file not found'}</span>
+      <div className="editor-pane-wrap">
+        {tabBar}
+        <div className="landing-pane">
+          <span className="message">{bufferError || 'file not found'}</span>
+        </div>
       </div>
     );
 

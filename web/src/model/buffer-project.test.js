@@ -1,4 +1,4 @@
-import { Map } from 'immutable';
+import { Map, fromJS } from 'immutable';
 import { vi } from 'vitest';
 
 import api from '../api';
@@ -9,6 +9,10 @@ import {
   sortBuffersByHierarchyDepth,
   isResourceRunnable,
   getDefaultRunnableResource,
+  isTopLevelCodeScript,
+  listProjectRootLuaScripts,
+  heuristicDefaultPlayScript,
+  resolvePlayResource,
   resourceIsBelow,
   rewriteResourceBelow,
   renameLoadedResourcesBelow,
@@ -150,6 +154,86 @@ describe('getDefaultRunnableResource', () => {
   });
 });
 
+describe('play script selection', () => {
+  const rootNodes = fromJS([
+    {
+      name: 'dust',
+      url: '/api/v1/dust',
+      children: [
+        {
+          name: 'code',
+          url: '/api/v1/dust/code',
+          children: [
+            {
+              name: 'awake',
+              url: '/api/v1/dust/code/awake',
+              children: [
+                { name: 'awake.lua', url: '/api/v1/dust/code/awake/awake.lua' },
+                { name: 'alt.lua', url: '/api/v1/dust/code/awake/alt.lua' },
+                {
+                  name: 'lib',
+                  url: '/api/v1/dust/code/awake/lib',
+                  children: [{ name: 'x.lua', url: '/api/v1/dust/code/awake/lib/x.lua' }],
+                },
+              ],
+            },
+            {
+              name: 'misc',
+              url: '/api/v1/dust/code/misc',
+              children: [
+                { name: 'one.lua', url: '/api/v1/dust/code/misc/one.lua' },
+                { name: 'two.lua', url: '/api/v1/dust/code/misc/two.lua' },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ]);
+
+  it('lists only top-level lua scripts for a project', () => {
+    const scripts = listProjectRootLuaScripts(rootNodes, 'awake');
+    expect(scripts.map((s) => s.name)).toEqual(['alt.lua', 'awake.lua']);
+  });
+
+  it('defaults to the script whose basename matches the project directory', () => {
+    const scripts = listProjectRootLuaScripts(rootNodes, 'awake');
+    expect(heuristicDefaultPlayScript('awake', scripts)).toBe(
+      '/api/v1/dust/code/awake/awake.lua',
+    );
+  });
+
+  it('returns null when no matching project-named script exists', () => {
+    const scripts = listProjectRootLuaScripts(rootNodes, 'misc');
+    expect(heuristicDefaultPlayScript('misc', scripts)).toBeNull();
+  });
+
+  it('plays a top-level code script as itself', () => {
+    expect(isTopLevelCodeScript('/api/v1/dust/code/foo.lua')).toBe(true);
+    expect(
+      resolvePlayResource({
+        activeBuffer: '/api/v1/dust/code/foo.lua',
+        project: 'foo',
+        scripts: [],
+        playScripts: new Map(),
+      }),
+    ).toBe('/api/v1/dust/code/foo.lua');
+  });
+
+  it('uses a session override when present among project scripts', () => {
+    const scripts = listProjectRootLuaScripts(rootNodes, 'awake');
+    const playScripts = new Map({ awake: '/api/v1/dust/code/awake/alt.lua' });
+    expect(
+      resolvePlayResource({
+        activeBuffer: '/api/v1/dust/code/awake/lib/x.lua',
+        project: 'awake',
+        scripts,
+        playScripts,
+      }),
+    ).toBe('/api/v1/dust/code/awake/alt.lua');
+  });
+});
+
 describe('resourceIsBelow and rewriteResourceBelow', () => {
   const ancestor = '/api/v1/dust/code/awake';
 
@@ -210,9 +294,19 @@ describe('saveProjectBuffers', () => {
     const blob = '/api/v1/dust/code/awake/sample.bin';
 
     const buffers = new Map({
-      [deep]: new Map({ project: 'awake', value: 'deep', lastModified: 't1' }),
-      [firstShallow]: new Map({ project: 'awake', value: 'a', lastModified: 't2' }),
-      [secondShallow]: new Map({ project: 'awake', value: 'mid', lastModified: 't3' }),
+      [deep]: new Map({ project: 'awake', value: 'deep', modified: true, lastModified: 't1' }),
+      [firstShallow]: new Map({
+        project: 'awake',
+        value: 'a',
+        modified: true,
+        lastModified: 't2',
+      }),
+      [secondShallow]: new Map({
+        project: 'awake',
+        value: 'mid',
+        modified: true,
+        lastModified: 't3',
+      }),
       [blob]: new Map({ project: 'awake', value: new Blob(['x']), lastModified: 't4' }),
     });
 

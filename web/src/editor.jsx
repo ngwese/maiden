@@ -256,6 +256,24 @@ class Editor extends Component {
     return model;
   }
 
+  // Drop an in-memory model so discarded edits cannot resurface on reopen.
+  disposeBuffer = (bufferName) => {
+    const key = bufferName || 'untitled';
+    const model = this.models.get(key);
+    if (!model) {
+      return;
+    }
+    if (this.editor && this.editor.getModel() === model) {
+      this.editor.setModel(null);
+    }
+    model.dispose();
+    this.models.delete(key);
+    if (this.props.bufferName === bufferName) {
+      this.clearRecoveryTimer();
+      this.modified = false;
+    }
+  };
+
   attachContentListener() {
     if (this.contentListener) {
       this.contentListener.dispose();

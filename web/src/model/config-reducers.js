@@ -7,6 +7,7 @@ const initialConfigState = {
     editorTheme: 'light',
     minimap: false,
     autoHideSections: false,
+    saveAllOnPlay: true,
   },
 };
 
@@ -15,13 +16,13 @@ const config = (state = initialConfigState, action) => {
     case UPDATE_EDITOR_CONFIG_SUCCESS:
       return {
         ...state,
-        editor: action.value,
+        editor: { ...initialConfigState.editor, ...action.value },
       };
 
     case EDITOR_CONFIG_SUCCESS:
       return {
         ...state,
-        editor: action.value,
+        editor: { ...initialConfigState.editor, ...action.value },
       };
 
     default:

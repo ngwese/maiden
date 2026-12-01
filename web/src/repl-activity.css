@@ -55,6 +55,7 @@
   margin-left: 12px;
   padding-left: 0px;
   padding-right: 0px;
+  padding-bottom: 2px;
   background-color: Transparent;
   background-repeat: no-repeat;
   border: none;
@@ -63,11 +64,11 @@
   outline: none;
   font-family: monospace;
   color: var(--interactive-medium-default);
-  border-bottom: 1px solid var(--interactive-trim-default); /* hack: match switcher background */
+  border-bottom: 2px solid transparent;
 }
 
 .repl-active-tab {
-  border-bottom: 1px solid var(--interactive-medium-selected);
+  border-bottom-color: var(--interactive-medium-selected);
   color: var(--interactive-medium-selected);
   font-weight: bold;
 }
