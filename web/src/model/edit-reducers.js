@@ -21,6 +21,7 @@ import {
   ROOT_LIST_SUCCESS,
   BUFFER_READ_SUCCESS,
   BUFFER_READ_FAILURE,
+  BUFFER_REHYDRATE,
   DIRECTORY_READ_SUCCESS,
   BUFFER_SAVE_SUCCESS,
   BUFFER_SELECT,
@@ -48,10 +49,35 @@ import {
   rewriteExpandedNodesBelow,
   rewriteResourceBelow,
   resourceIsBelow,
+  resourceBasename,
 } from './buffer-project';
+import {
+  saveModifiedBuffer,
+  loadModifiedBuffer,
+  clearModifiedBuffer,
+  renameModifiedBuffer,
+} from './buffer-storage';
 
 import api, { DUST_CODE_RESOURCE } from '../api';
 import { UNTITLED_SCRIPT } from '../constants';
+
+const persistBufferRecovery = (resource, buffer, name) => {
+  if (!resource || !buffer || !buffer.get('modified')) {
+    clearModifiedBuffer(resource);
+    return;
+  }
+  const value = buffer.get('value');
+  if (typeof value !== 'string') {
+    return;
+  }
+  saveModifiedBuffer(resource, {
+    value,
+    contentType: buffer.get('contentType') || 'text/utf-8',
+    lastModified: buffer.get('lastModified') || null,
+    virtual: Boolean(buffer.get('virtual')),
+    name: name || resourceBasename(resource),
+  });
+};
 
 /*
 
@@ -120,6 +146,7 @@ const handleScriptNew = (action, state) => {
 
   const newBuffer = new Map({
     modified: true,
+    virtual: true,
     value: action.value || '',
     contentType: 'text/utf-8',
     project: projectForResource(newResource),
@@ -132,6 +159,8 @@ const handleScriptNew = (action, state) => {
     action.siblingResource,
     categoryIndex,
   );
+
+  persistBufferRecovery(newResource, newBuffer, newName);
 
   return {
     ...state,
@@ -166,7 +195,37 @@ const handleBufferChange = (action, state) => {
     modified,
     contentType: buffer.get('contentType'),
   });
-  return { ...state, buffers: state.buffers.set(action.resource, buffer.merge(changes)) };
+  const nextBuffer = buffer.merge(changes);
+  persistBufferRecovery(action.resource, nextBuffer);
+  return { ...state, buffers: state.buffers.set(action.resource, nextBuffer) };
+};
+
+// Re-attach virtual file nodes from modified buffers after a listing refresh.
+// Ancestor directoryReads replace child dir nodes and would otherwise drop
+// nested virtuals (muxInVirtualNodes only preserves direct virtual children).
+const ensureVirtualNodesFromBuffers = (rootNodes, buffers) => {
+  let next = rootNodes;
+  buffers.forEach((buffer, resource) => {
+    if (!buffer || !buffer.get('virtual')) {
+      return;
+    }
+    if (nodeForResource(next, resource)) {
+      return;
+    }
+    const parentResource = resource.replace(/\/[^/]+$/, '');
+    const parentNode = nodeForResource(next, parentResource);
+    if (!parentNode || !nodeIsDir(parentNode)) {
+      return;
+    }
+    const name = resourceBasename(resource);
+    const category = api.categoryFromResource(resource) || 'dust';
+    const categoryIndex = rootCategoryIndex(next, category);
+    if (categoryIndex < 0) {
+      return;
+    }
+    next = spliceFileInfo(next, virtualNode(name, resource), parentResource, categoryIndex);
+  });
+  return next;
 };
 
 const handleRootList = (action, state) => {
@@ -174,14 +233,14 @@ const handleRootList = (action, state) => {
   let rootNode = directoryNode(action.name, action.value.url, fromJS(action.value.entries));
 
   const existingRootIndex = state.rootNodes.findIndex((n) => n.get('name') === action.name);
-  if (existingRootIndex > 0) {
+  if (existingRootIndex >= 0) {
     const virtuals = collectVirtualNodes(state.rootNodes.getIn([existingRootIndex, 'children']));
     const rootChildren = rootNode.get('children');
     rootNode = rootNode.set('children', spliceNodes(rootChildren, virtuals));
   }
 
   let rootNodes;
-  if (existingRootIndex > 0) {
+  if (existingRootIndex >= 0) {
     rootNodes = sortDir(
       state.rootNodes.set(existingRootIndex, rootNode),
       new List([existingRootIndex]),
@@ -191,7 +250,10 @@ const handleRootList = (action, state) => {
     rootNodes = sortDir(rootNodes, new List([rootNodes.size - 1]));
   }
 
-  return { ...state, rootNodes };
+  return {
+    ...state,
+    rootNodes: ensureVirtualNodesFromBuffers(rootNodes, state.buffers),
+  };
 };
 
 // IDEA: might be cool if this copied 'template.lua' as a starting point
@@ -201,6 +263,8 @@ const handleResourceDeleteSuccess = (action, state) => {
   const childPath = keyPathForResource(state.rootNodes, action.resource);
   const newRootNodes = state.rootNodes.removeIn(childPath);
   const newActiveBuffer = state.activeBuffer === action.resource ? undefined : state.activeBuffer;
+
+  clearModifiedBuffer(action.resource);
 
   return {
     ...state,
@@ -288,6 +352,8 @@ const handleResourceRenameSuccess = (action, state) => {
     newResource,
   );
 
+  renameModifiedBuffer(action.resource, newResource, action.newName);
+
   return {
     ...state,
     activeBuffer,
@@ -295,6 +361,62 @@ const handleResourceRenameSuccess = (action, state) => {
     buffers,
     expandedNodes,
     activeNode: newResource,
+  };
+};
+
+const handleBufferRehydrate = (action, state) => {
+  const { resource, payload } = action;
+  if (!resource || !payload || typeof payload.value !== 'string') {
+    return state;
+  }
+
+  const nextBuffer = new Map({
+    value: payload.value,
+    modified: true,
+    contentType: payload.contentType || 'text/utf-8',
+    lastModified: payload.lastModified || null,
+    stale: false,
+    staleDismissed: false,
+    project: projectForResource(resource),
+    ...(payload.virtual ? { virtual: true } : {}),
+  });
+
+  let { rootNodes } = state;
+  if (payload.virtual) {
+    const name = payload.name || resourceBasename(resource);
+    const parentResource = resource.replace(/\/[^/]+$/, '');
+    const parentPath = keyPathForResource(rootNodes, parentResource);
+    const parentNode = parentPath ? rootNodes.getIn(parentPath) : undefined;
+
+    // Only splice once the parent directory is in the listing. Falling back to
+    // the category root would create a "loose" dust child above the sections.
+    if (parentPath && parentNode && nodeIsDir(parentNode)) {
+      const existingPath = keyPathForResource(rootNodes, resource);
+      const existingParentPath = existingPath ? keyPathParent(existingPath) : undefined;
+      const underCorrectParent =
+        existingParentPath && existingParentPath.equals(parentPath);
+
+      if (existingPath && !underCorrectParent) {
+        rootNodes = rootNodes.removeIn(existingPath);
+      }
+
+      if (!underCorrectParent) {
+        const category = api.categoryFromResource(resource) || 'dust';
+        const categoryIndex = rootCategoryIndex(rootNodes, category);
+        rootNodes = spliceFileInfo(
+          rootNodes,
+          virtualNode(name, resource),
+          parentResource,
+          categoryIndex,
+        );
+      }
+    }
+  }
+
+  return {
+    ...state,
+    rootNodes,
+    buffers: state.buffers.set(resource, nextBuffer),
   };
 };
 
@@ -311,24 +433,41 @@ const edit = (state = initialEditState, action) => {
     case ROOT_LIST_SUCCESS:
       return handleRootList(action, state);
 
-    case BUFFER_READ_SUCCESS:
+    case BUFFER_READ_SUCCESS: {
+      const recovered = loadModifiedBuffer(action.resource);
+      if (recovered && recovered.value === action.value) {
+        clearModifiedBuffer(action.resource);
+      }
+      const useRecovery = recovered && recovered.value !== action.value;
       return {
         ...state,
         buffers: state.buffers.set(
           action.resource,
           new Map({
-            value: action.value,
-            modified: false,
+            value: useRecovery ? recovered.value : action.value,
+            modified: Boolean(useRecovery),
             contentType: action.contentType,
             lastModified: action.lastModified || null,
             stale: false,
             staleDismissed: false,
             project: projectForResource(action.resource),
+            ...(useRecovery && recovered.virtual ? { virtual: true } : {}),
           }),
         ),
       };
+    }
 
     case BUFFER_READ_FAILURE: {
+      const recovered = loadModifiedBuffer(action.resource);
+      if (recovered) {
+        return handleBufferRehydrate(
+          {
+            resource: action.resource,
+            payload: recovered,
+          },
+          state,
+        );
+      }
       const error =
         (action.error && action.error.message) || action.error || 'file not found';
       return {
@@ -344,11 +483,17 @@ const edit = (state = initialEditState, action) => {
       };
     }
 
+    case BUFFER_REHYDRATE:
+      return handleBufferRehydrate(action, state);
+
     case DIRECTORY_READ_SUCCESS:
       // console.log("splice", state.rootNodes, action.resource, action.value)
       return {
         ...state,
-        rootNodes: spliceDirInfo(state.rootNodes, action.resource, fromJS(action.value.entries)),
+        rootNodes: ensureVirtualNodesFromBuffers(
+          spliceDirInfo(state.rootNodes, action.resource, fromJS(action.value.entries)),
+          state.buffers,
+        ),
       };
 
     case BUFFER_SAVE_SUCCESS: {
@@ -366,6 +511,7 @@ const edit = (state = initialEditState, action) => {
       if (savedBuffer.has('virtual')) {
         savedBuffer = savedBuffer.delete('virtual');
       }
+      clearModifiedBuffer(action.resource);
       return {
         ...state,
         buffers: state.buffers.set(action.resource, savedBuffer),

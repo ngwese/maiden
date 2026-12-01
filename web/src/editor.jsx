@@ -14,6 +14,9 @@ const EDITOR_FONT_SIZE = 12;
 const EDITOR_LINE_HEIGHT = 16;
 const EDITOR_FONT_FAMILY = 'Monaco, Menlo, "Ubuntu Mono", Consolas, source-code-pro, monospace';
 
+// Flush unsaved Monaco edits into Redux/localStorage after idle typing.
+const RECOVERY_IDLE_MS = 5000;
+
 /** Badge labels for vim modes we surface (visual stays unmarked). */
 function vimBadgeLabel(modeName) {
   if (modeName === 'normal') {
@@ -58,6 +61,7 @@ class Editor extends Component {
     this.contentListener = null;
     this.keyDownListener = null;
     this.layoutListener = null;
+    this.recoveryTimer = null;
     this.containerRef = React.createRef();
     this.vimPromptRef = React.createRef();
     this.state = {
@@ -118,6 +122,7 @@ class Editor extends Component {
 
     this.props.editorConfig(api.editorConfigResource());
     commandService.registerCommand('eval', () => this.handleEval());
+    window.addEventListener('pagehide', this.flushRecovery);
   }
 
   componentDidUpdate(prevProps) {
@@ -130,6 +135,7 @@ class Editor extends Component {
       prevProps.width !== this.props.width || prevProps.height !== this.props.height;
 
     if (bufferChanged || (sizeChanged && this.modified)) {
+      this.clearRecoveryTimer();
       if (prevProps.bufferName && this.modified) {
         this.props.bufferChange(prevProps.bufferName, this.getValue());
       }
@@ -162,6 +168,8 @@ class Editor extends Component {
   }
 
   componentWillUnmount() {
+    window.removeEventListener('pagehide', this.flushRecovery);
+    this.clearRecoveryTimer();
     if (this.props.bufferName && this.editor) {
       this.props.bufferChange(this.props.bufferName, this.getValue());
     }
@@ -197,13 +205,37 @@ class Editor extends Component {
     if (bufferName !== this.props.bufferName) {
       console.log('buffer save mismatch ', bufferName, ' vs ', this.props.bufferName);
     }
+    this.clearRecoveryTimer();
     this.props.bufferChange(this.props.bufferName, this.getValue());
   };
 
   bufferWasSaved = (bufferName) => {
     if (this.props.bufferName === bufferName) {
       this.modified = false;
+      this.clearRecoveryTimer();
     }
+  };
+
+  clearRecoveryTimer = () => {
+    if (this.recoveryTimer) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
+  };
+
+  flushRecovery = () => {
+    this.clearRecoveryTimer();
+    if (this.props.bufferName && this.editor && this.modified) {
+      this.props.bufferChange(this.props.bufferName, this.getValue());
+    }
+  };
+
+  scheduleRecoveryFlush = () => {
+    this.clearRecoveryTimer();
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = null;
+      this.flushRecovery();
+    }, RECOVERY_IDLE_MS);
   };
 
   modelUriFor(bufferName) {
@@ -233,6 +265,7 @@ class Editor extends Component {
         this.modified = true;
         this.props.bufferChange(this.props.bufferName, this.getValue());
       }
+      this.scheduleRecoveryFlush();
     });
   }
 

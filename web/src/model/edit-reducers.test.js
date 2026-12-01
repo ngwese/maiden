@@ -4,6 +4,7 @@ import scripts from './edit-reducers';
 import {
   BUFFER_READ_SUCCESS,
   BUFFER_READ_FAILURE,
+  BUFFER_REHYDRATE,
   BUFFER_SAVE_SUCCESS,
   BUFFER_MARK_STALE,
   BUFFER_DISMISS_STALE,
@@ -11,7 +12,14 @@ import {
   BUFFER_CHANGE,
   SCRIPT_NEW,
   RESOURCE_RENAME_SUCCESS,
+  RESOURCE_DELETE_SUCCESS,
+  DIRECTORY_READ_SUCCESS,
 } from './edit-actions';
+import { loadModifiedBuffer, saveModifiedBuffer } from './buffer-storage';
+
+beforeEach(() => {
+  window.localStorage.clear();
+});
 
 it('initial state should have empty list', () => {
   const state = scripts(undefined, { type: '@@INIT' });
@@ -143,8 +151,11 @@ it('SCRIPT_NEW beside a project file tags the new buffer with that project', () 
   const newResource = '/api/v1/dust/code/awake/helper.lua';
   expect(state.buffers.has(newResource)).toBe(true);
   expect(state.buffers.get(newResource).get('project')).toBe('awake');
+  expect(state.buffers.get(newResource).get('virtual')).toBe(true);
   expect(state.activeBuffer).toBe(newResource);
   expect(state.activeNode).toBe(newResource);
+  expect(loadModifiedBuffer(newResource).value).toBe('-- new');
+  expect(loadModifiedBuffer(newResource).virtual).toBe(true);
 });
 
 it('BUFFER_CHANGE keeps the existing project tag', () => {
@@ -307,6 +318,399 @@ it('RESOURCE_RENAME_SUCCESS on a file moves only that buffer', () => {
   expect(state.buffers.get(other).get('value')).toBe('other');
   expect(state.activeBuffer).toBe(newResource);
   expect(state.expandedNodes.has('/api/v1/dust/code/awake')).toBe(true);
+});
+
+it('BUFFER_CHANGE persists modified buffer contents to localStorage', () => {
+  const resource = '/api/v1/dust/code/awake/a.lua';
+  let state = scripts(undefined, {
+    type: BUFFER_READ_SUCCESS,
+    resource,
+    value: 'print(1)',
+    contentType: 'text/plain',
+    lastModified: 'Sun, 06 Nov 1994 08:49:37 GMT',
+  });
+  state = scripts(state, {
+    type: BUFFER_CHANGE,
+    resource,
+    value: 'print(2)',
+  });
+  expect(state.buffers.get(resource).get('modified')).toBe(true);
+  expect(loadModifiedBuffer(resource).value).toBe('print(2)');
+});
+
+it('BUFFER_SAVE_SUCCESS clears localStorage recovery', () => {
+  const resource = '/api/v1/dust/code/awake/a.lua';
+  let state = scripts(undefined, {
+    type: BUFFER_READ_SUCCESS,
+    resource,
+    value: 'print(1)',
+    contentType: 'text/plain',
+    lastModified: 'Sun, 06 Nov 1994 08:49:37 GMT',
+  });
+  state = scripts(state, { type: BUFFER_CHANGE, resource, value: 'print(2)' });
+  expect(loadModifiedBuffer(resource)).not.toBeNull();
+
+  state = scripts(state, {
+    type: BUFFER_SAVE_SUCCESS,
+    resource,
+    lastModified: 'Mon, 07 Nov 1994 08:49:37 GMT',
+  });
+  expect(loadModifiedBuffer(resource)).toBeNull();
+  expect(state.buffers.get(resource).get('modified')).toBe(false);
+});
+
+it('BUFFER_READ_SUCCESS reconnects recovered edits over server content', () => {
+  const resource = '/api/v1/dust/code/awake/a.lua';
+  saveModifiedBuffer(resource, {
+    value: 'print("local")',
+    contentType: 'text/utf-8',
+    name: 'a.lua',
+  });
+
+  const state = scripts(undefined, {
+    type: BUFFER_READ_SUCCESS,
+    resource,
+    value: 'print("server")',
+    contentType: 'text/plain',
+    lastModified: 'Sun, 06 Nov 1994 08:49:37 GMT',
+  });
+
+  expect(state.buffers.get(resource).get('value')).toBe('print("local")');
+  expect(state.buffers.get(resource).get('modified')).toBe(true);
+  expect(state.buffers.get(resource).get('lastModified')).toBe('Sun, 06 Nov 1994 08:49:37 GMT');
+});
+
+it('BUFFER_READ_SUCCESS clears recovery when it matches server content', () => {
+  const resource = '/api/v1/dust/code/awake/a.lua';
+  saveModifiedBuffer(resource, {
+    value: 'print(1)',
+    contentType: 'text/utf-8',
+    name: 'a.lua',
+  });
+
+  const state = scripts(undefined, {
+    type: BUFFER_READ_SUCCESS,
+    resource,
+    value: 'print(1)',
+    contentType: 'text/plain',
+    lastModified: 'Sun, 06 Nov 1994 08:49:37 GMT',
+  });
+
+  expect(state.buffers.get(resource).get('modified')).toBe(false);
+  expect(loadModifiedBuffer(resource)).toBeNull();
+});
+
+it('BUFFER_READ_FAILURE restores recovered virtual buffer instead of error', () => {
+  const resource = '/api/v1/dust/code/awake/untitled.lua';
+  saveModifiedBuffer(resource, {
+    value: '-- draft',
+    contentType: 'text/utf-8',
+    virtual: true,
+    name: 'untitled.lua',
+  });
+
+  const initial = {
+    activeBuffer: undefined,
+    rootNodes: fromJS([
+      {
+        name: 'dust',
+        url: '/api/v1/dust',
+        children: [
+          {
+            name: 'code',
+            url: '/api/v1/dust/code',
+            children: [
+              {
+                name: 'awake',
+                url: '/api/v1/dust/code/awake',
+                children: [],
+              },
+            ],
+          },
+        ],
+      },
+    ]),
+    buffers: new Map(),
+    activeNode: undefined,
+    expandedNodes: new Set(),
+  };
+
+  const state = scripts(initial, {
+    type: BUFFER_READ_FAILURE,
+    resource,
+    error: 'Not Found',
+  });
+
+  expect(state.buffers.get(resource).get('value')).toBe('-- draft');
+  expect(state.buffers.get(resource).get('modified')).toBe(true);
+  expect(state.buffers.get(resource).get('virtual')).toBe(true);
+  expect(state.buffers.get(resource).has('error')).toBe(false);
+});
+
+it('BUFFER_REHYDRATE inserts virtual node and modified buffer', () => {
+  const resource = '/api/v1/dust/code/awake/draft.lua';
+  const initial = {
+    activeBuffer: undefined,
+    rootNodes: fromJS([
+      {
+        name: 'dust',
+        url: '/api/v1/dust',
+        children: [
+          {
+            name: 'code',
+            url: '/api/v1/dust/code',
+            children: [
+              {
+                name: 'awake',
+                url: '/api/v1/dust/code/awake',
+                children: [],
+              },
+            ],
+          },
+        ],
+      },
+    ]),
+    buffers: new Map(),
+    activeNode: undefined,
+    expandedNodes: new Set(),
+  };
+
+  const state = scripts(initial, {
+    type: BUFFER_REHYDRATE,
+    resource,
+    payload: {
+      value: '-- recovered',
+      contentType: 'text/utf-8',
+      virtual: true,
+      name: 'draft.lua',
+      lastModified: null,
+    },
+  });
+
+  expect(state.buffers.get(resource).get('value')).toBe('-- recovered');
+  expect(state.buffers.get(resource).get('modified')).toBe(true);
+  expect(state.buffers.get(resource).get('virtual')).toBe(true);
+  const awakeChildren = state.rootNodes.getIn([0, 'children', 0, 'children', 0, 'children']);
+  expect(awakeChildren.some((n) => n.get('url') === resource && n.get('virtual'))).toBe(true);
+});
+
+it('BUFFER_REHYDRATE does not insert a loose dust child when parent is missing', () => {
+  const resource = '/api/v1/dust/code/awake/draft.lua';
+  const initial = {
+    activeBuffer: undefined,
+    rootNodes: fromJS([
+      {
+        name: 'dust',
+        url: '/api/v1/dust',
+        children: [
+          {
+            name: 'code',
+            url: '/api/v1/dust/code',
+            children: [],
+          },
+        ],
+      },
+    ]),
+    buffers: new Map(),
+    activeNode: undefined,
+    expandedNodes: new Set(),
+  };
+
+  const state = scripts(initial, {
+    type: BUFFER_REHYDRATE,
+    resource,
+    payload: {
+      value: '-- recovered',
+      contentType: 'text/utf-8',
+      virtual: true,
+      name: 'draft.lua',
+      lastModified: null,
+    },
+  });
+
+  expect(state.buffers.get(resource).get('value')).toBe('-- recovered');
+  const dustChildren = state.rootNodes.getIn([0, 'children']);
+  expect(dustChildren.some((n) => n.get('url') === resource)).toBe(false);
+  expect(dustChildren.every((n) => n.has('children'))).toBe(true);
+});
+
+it('BUFFER_REHYDRATE moves a misplaced loose virtual node under its parent', () => {
+  const resource = '/api/v1/dust/code/awake/draft.lua';
+  const initial = {
+    activeBuffer: undefined,
+    rootNodes: fromJS([
+      {
+        name: 'dust',
+        url: '/api/v1/dust',
+        children: [
+          {
+            name: 'code',
+            url: '/api/v1/dust/code',
+            children: [
+              {
+                name: 'awake',
+                url: '/api/v1/dust/code/awake',
+                children: [],
+              },
+            ],
+          },
+          { name: 'draft.lua', url: resource, virtual: true },
+        ],
+      },
+    ]),
+    buffers: new Map(),
+    activeNode: undefined,
+    expandedNodes: new Set(),
+  };
+
+  const state = scripts(initial, {
+    type: BUFFER_REHYDRATE,
+    resource,
+    payload: {
+      value: '-- recovered',
+      contentType: 'text/utf-8',
+      virtual: true,
+      name: 'draft.lua',
+      lastModified: null,
+    },
+  });
+
+  const dustChildren = state.rootNodes.getIn([0, 'children']);
+  expect(dustChildren.some((n) => n.get('url') === resource)).toBe(false);
+  const awakeChildren = state.rootNodes.getIn([0, 'children', 0, 'children', 0, 'children']);
+  expect(awakeChildren.some((n) => n.get('url') === resource && n.get('virtual'))).toBe(true);
+});
+
+it('DIRECTORY_READ_SUCCESS reattaches nested virtual nodes wiped by ancestor refresh', () => {
+  const resource = '/api/v1/dust/code/awake/draft.lua';
+  const code = '/api/v1/dust/code';
+  const awake = '/api/v1/dust/code/awake';
+  const initial = {
+    activeBuffer: resource,
+    rootNodes: fromJS([
+      {
+        name: 'dust',
+        url: '/api/v1/dust',
+        children: [
+          {
+            name: 'code',
+            url: code,
+            children: [
+              {
+                name: 'awake',
+                url: awake,
+                children: [{ name: 'draft.lua', url: resource, virtual: true }],
+              },
+            ],
+          },
+        ],
+      },
+    ]),
+    buffers: new Map({
+      [resource]: new Map({
+        value: '-- recovered',
+        modified: true,
+        virtual: true,
+        contentType: 'text/utf-8',
+      }),
+    }),
+    activeNode: resource,
+    expandedNodes: new Set(),
+  };
+
+  // Refreshing `code` replaces the awake dir node and would drop nested virtuals.
+  const state = scripts(initial, {
+    type: DIRECTORY_READ_SUCCESS,
+    resource: code,
+    value: {
+      entries: [{ name: 'awake', url: awake, children: [{ name: 'awake.lua', url: `${awake}/awake.lua` }] }],
+    },
+  });
+
+  const awakeChildren = state.rootNodes.getIn([0, 'children', 0, 'children', 0, 'children']);
+  expect(awakeChildren.some((n) => n.get('url') === `${awake}/awake.lua`)).toBe(true);
+  expect(awakeChildren.some((n) => n.get('url') === resource && n.get('virtual'))).toBe(true);
+});
+
+it('RESOURCE_DELETE_SUCCESS clears localStorage recovery for real files', () => {
+  const resource = '/api/v1/dust/code/awake/a.lua';
+  saveModifiedBuffer(resource, { value: 'x', name: 'a.lua' });
+
+  const initial = {
+    activeBuffer: resource,
+    rootNodes: fromJS([
+      {
+        name: 'dust',
+        url: '/api/v1/dust',
+        children: [
+          {
+            name: 'code',
+            url: '/api/v1/dust/code',
+            children: [
+              {
+                name: 'awake',
+                url: '/api/v1/dust/code/awake',
+                children: [{ name: 'a.lua', url: resource }],
+              },
+            ],
+          },
+        ],
+      },
+    ]),
+    buffers: new Map({
+      [resource]: new Map({ value: 'x', modified: true }),
+    }),
+    activeNode: resource,
+    expandedNodes: new Set(),
+  };
+
+  scripts(initial, { type: RESOURCE_DELETE_SUCCESS, resource });
+  expect(loadModifiedBuffer(resource)).toBeNull();
+});
+
+it('RESOURCE_DELETE_SUCCESS clears localStorage recovery for virtual files', () => {
+  const resource = '/api/v1/dust/code/awake/untitled.lua';
+  saveModifiedBuffer(resource, {
+    value: '-- draft',
+    name: 'untitled.lua',
+    virtual: true,
+  });
+
+  const initial = {
+    activeBuffer: resource,
+    rootNodes: fromJS([
+      {
+        name: 'dust',
+        url: '/api/v1/dust',
+        children: [
+          {
+            name: 'code',
+            url: '/api/v1/dust/code',
+            children: [
+              {
+                name: 'awake',
+                url: '/api/v1/dust/code/awake',
+                children: [{ name: 'untitled.lua', url: resource, virtual: true }],
+              },
+            ],
+          },
+        ],
+      },
+    ]),
+    buffers: new Map({
+      [resource]: new Map({
+        value: '-- draft',
+        modified: true,
+        virtual: true,
+      }),
+    }),
+    activeNode: resource,
+    expandedNodes: new Set(),
+  };
+
+  const state = scripts(initial, { type: RESOURCE_DELETE_SUCCESS, resource });
+  expect(loadModifiedBuffer(resource)).toBeNull();
+  expect(state.buffers.has(resource)).toBe(false);
 });
 
 // TODO: figure out how to test the internal functions

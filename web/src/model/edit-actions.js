@@ -1,5 +1,7 @@
 import api, { readLastModified } from '../api';
 import { buffersForProject, sortBuffersByHierarchyDepth, resourceBasename } from './buffer-project';
+import { listModifiedBuffers } from './buffer-storage';
+import { nodeForResource } from './listing';
 
 export const ROOT_LIST_REQUEST = 'ROOT_LIST_REQUEST';
 export const ROOT_LIST_SUCCESS = 'ROOT_LIST_SUCCESS';
@@ -15,6 +17,7 @@ export const DIRECTORY_READ_FAILURE = 'DIRECTORY_READ_FAILURE';
 
 export const BUFFER_CHANGE = 'BUFFER_CHANGE';
 export const BUFFER_SELECT = 'BUFFER_SELECT';
+export const BUFFER_REHYDRATE = 'BUFFER_REHYDRATE';
 
 export const BUFFER_SAVE_REQUEST = 'BUFFER_SAVE_REQUEST';
 export const BUFFER_SAVE_SUCCESS = 'BUFFER_SAVE_SUCCESS';
@@ -113,6 +116,12 @@ export const bufferClearStale = (resource) => ({ type: BUFFER_CLEAR_STALE, resou
 export const bufferChange = (resource, value) => ({ type: BUFFER_CHANGE, resource, value });
 
 export const bufferSelect = (resource) => ({ type: BUFFER_SELECT, resource });
+
+export const bufferRehydrate = (resource, payload) => ({
+  type: BUFFER_REHYDRATE,
+  resource,
+  payload,
+});
 
 export const scriptNew = (siblingResource, value, name, category) => ({
   type: SCRIPT_NEW,
@@ -267,12 +276,12 @@ export const directoryRead = (resource) => (dispatch) => {
   return fetch(resource)
     .then((response) => {
       if (response.ok) {
-        response.json().then((data) => {
+        return response.json().then((data) => {
           dispatch(directoryReadSuccess(resource, data));
         });
-      } else {
-        dispatch(directoryReadFailure(resource));
       }
+      dispatch(directoryReadFailure(resource));
+      return null;
     })
     .catch((error) => {
       dispatch(directoryReadFailure(resource, error));
@@ -309,6 +318,32 @@ export const directoryReadRecursive = (resource) => async (dispatch) => {
     await dispatch(directoryRead(node.url));
     return `${url}/${name}`;
   });
+};
+
+let modifiedBuffersRehydrated = false;
+
+// Restore modified buffers from localStorage, expand their ancestors in the
+// explorer, and refresh non-virtual files from the server for mtime/stale.
+export const rehydrateModifiedBuffers = () => async (dispatch) => {
+  if (modifiedBuffersRehydrated) {
+    return;
+  }
+  modifiedBuffersRehydrated = true;
+
+  const entries = listModifiedBuffers();
+  for (const entry of entries) {
+    // Install the buffer first so DIRECTORY_READ_SUCCESS can re-attach the
+    // virtual node after ancestor refreshes replace nested listing nodes.
+    dispatch(bufferRehydrate(entry.resource, entry));
+    // eslint-disable-next-line no-await-in-loop
+    await dispatch(directoryReadRecursive(entry.resource));
+    // Final placement once parents are loaded (and relocate if needed).
+    dispatch(bufferRehydrate(entry.resource, entry));
+    if (!entry.virtual) {
+      // Refresh server content/mtime; reducer overlays recovered edits.
+      dispatch(bufferRead(entry.resource));
+    }
+  }
 };
 
 export const bufferSave =
@@ -406,8 +441,20 @@ export const projectBuffersChangedOnDisk = (project) => async (dispatch, getStat
   return checks.filter(Boolean);
 };
 
-export const resourceDelete = (resource, cb) => (dispatch) => {
+export const resourceDelete = (resource, cb) => (dispatch, getState) => {
   dispatch(resourceDeleteRequest(resource));
+
+  const { buffers, rootNodes } = getState().edit;
+  const buffer = buffers.get(resource);
+  const node = nodeForResource(rootNodes, resource);
+  const isVirtual = Boolean((buffer && buffer.get('virtual')) || (node && node.get('virtual')));
+
+  // Virtual files never hit the device; finish locally so recovery is cleared.
+  if (isVirtual) {
+    dispatch(resourceDeleteSuccess(resource));
+    return cb ? cb() : null;
+  }
+
   return api.deleteResource(resource, (response) => {
     // FIXME: handle errors
     dispatch(resourceDeleteSuccess(resource, response.entity));
