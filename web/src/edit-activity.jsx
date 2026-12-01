@@ -706,6 +706,7 @@ class EditActivity extends Component {
             style={explorerStyle}
             data={this.props.explorerData}
             bufferSelect={this.props.bufferSelect}
+            tabPin={this.props.tabPin}
             directoryRead={this.props.directoryRead}
             directoryCreate={this.props.explorerDirectoryCreate}
             scriptCreate={this.props.explorerScriptNew}

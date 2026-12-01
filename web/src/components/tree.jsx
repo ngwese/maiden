@@ -58,7 +58,7 @@ const Header = ({ node, style }) => (
 
 class Container extends Component {
   render() {
-    const { style, decorators, terminal, onClick, node } = this.props;
+    const { style, decorators, terminal, onClick, onDoubleClick, node } = this.props;
     const ToggleDecorator = decorators.Toggle;
     const HeaderDecorator = decorators.Header;
     const rowStyle = {
@@ -68,7 +68,7 @@ class Container extends Component {
     };
 
     return (
-      <div onClick={onClick} style={rowStyle} role="presentation">
+      <div onClick={onClick} onDoubleClick={onDoubleClick} style={rowStyle} role="presentation">
         {!terminal ? (
           <span className="explorer-tree-toggle">
             <ToggleDecorator style={style.toggle} toggled={!!node.toggled} />
@@ -97,8 +97,15 @@ class TreeNode extends Component {
     }
   };
 
+  onDoubleClick = () => {
+    const { node, onDoubleClick } = this.props;
+    if (onDoubleClick) {
+      onDoubleClick(node);
+    }
+  };
+
   render() {
-    const { node, style, decorators: propsDecorators, onToggle } = this.props;
+    const { node, style, decorators: propsDecorators, onToggle, onDoubleClick } = this.props;
     const nodeDecorators = { ...propsDecorators, ...(node.decorators || {}) };
     const terminal = !node.children;
     const headerStyle = { ...style, container: style.container };
@@ -110,15 +117,16 @@ class TreeNode extends Component {
           decorators={nodeDecorators}
           node={node}
           onClick={this.onClick}
+          onDoubleClick={this.onDoubleClick}
           style={headerStyle}
           terminal={terminal}
         />
-        {node.toggled ? this.renderChildren(nodeDecorators, onToggle) : null}
+        {node.toggled ? this.renderChildren(nodeDecorators, onToggle, onDoubleClick) : null}
       </li>
     );
   }
 
-  renderChildren(nodeDecorators, onToggle) {
+  renderChildren(nodeDecorators, onToggle, onDoubleClick) {
     const { node, style, decorators: propsDecorators } = this.props;
     const LoadingDecorator = nodeDecorators.Loading;
 
@@ -145,6 +153,7 @@ class TreeNode extends Component {
             decorators={propsDecorators}
             node={child}
             onToggle={onToggle}
+            onDoubleClick={onDoubleClick}
             style={style}
           />
         ))}
@@ -155,7 +164,13 @@ class TreeNode extends Component {
 
 class Tree extends Component {
   render() {
-    const { data: propsData, onToggle, style, decorators: propsDecorators } = this.props;
+    const {
+      data: propsData,
+      onToggle,
+      onDoubleClick,
+      style,
+      decorators: propsDecorators,
+    } = this.props;
     const data = Array.isArray(propsData) ? propsData : [propsData];
     const treeDecorators = propsDecorators || decorators;
 
@@ -167,6 +182,7 @@ class Tree extends Component {
             decorators={treeDecorators}
             node={node}
             onToggle={onToggle}
+            onDoubleClick={onDoubleClick}
             style={style.tree.node}
           />
         ))}

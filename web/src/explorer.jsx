@@ -183,6 +183,12 @@ class Section extends Component {
     this.setState({ selectedNode: node });
   };
 
+  onDoubleClick = (node) => {
+    if (!node.children && this.props.tabPin) {
+      this.props.tabPin(node.url);
+    }
+  };
+
   onHeaderToggle = () => {
     // Ignore the click that often follows a drag or resize gesture.
     if (this.state.dragging || this.dragMoved || this.state.resizing || this.resizeMoved) {
@@ -508,6 +514,7 @@ class Section extends Component {
         style={treeStyle}
         data={data}
         onToggle={this.onToggle}
+        onDoubleClick={this.onDoubleClick}
         decorators={explorerDecorators}
       />
     ) : null;
@@ -615,6 +622,7 @@ const sectionSharedProps = (props, sectionUrls, lockHeights) => ({
   explorerToggleNode: props.explorerToggleNode,
   explorerActiveNode: props.explorerActiveNode,
   bufferSelect: props.bufferSelect,
+  tabPin: props.tabPin,
   directoryRead: props.directoryRead,
   directoryCreate: props.directoryCreate,
   scriptCreate: props.scriptCreate,
@@ -765,6 +773,12 @@ class Explorer extends Component {
     this.props.explorerActiveNode(node);
   };
 
+  onLooseDoubleClick = (node) => {
+    if (!node.children && this.props.tabPin) {
+      this.props.tabPin(node.url);
+    }
+  };
+
   onSectionDrop = (draggedName, targetName) => {
     const dustNode = (this.props.data || []).find((n) => n.name === USER_DATA_PATH);
     const dustChildren = dustNode && dustNode.children ? dustNode.children : [];
@@ -851,6 +865,7 @@ class Explorer extends Component {
               style={treeStyle}
               data={looseNodes}
               onToggle={this.onLooseToggle}
+              onDoubleClick={this.onLooseDoubleClick}
               decorators={explorerDecorators}
             />
           </ScrollArea>
