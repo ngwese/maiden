@@ -11,13 +11,65 @@
 }
 
 .editor-tab-bar-tabs {
+  position: relative;
   display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: stretch;
+}
+
+.editor-tab-bar-tabs-viewport {
   flex: 1 1 auto;
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
+  /* Overlay scrollbar is custom; keep native chrome out of layout. */
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.editor-tab-bar-tabs-viewport::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.editor-tab-bar-tabs-row {
+  display: flex;
   align-items: stretch;
+  height: 100%;
   gap: 0;
+  width: max-content;
+}
+
+.editor-tab-bar-scroll-rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  z-index: 5;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms linear;
+}
+
+.editor-tab-bar-scroll-rail.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.editor-tab-bar-scroll-thumb {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 24px;
+  border-radius: 0;
+  background: var(--neutral-medium-default);
+  opacity: 0.35;
+  cursor: default;
+  box-sizing: border-box;
+  touch-action: none;
 }
 
 .editor-tab {
@@ -26,9 +78,12 @@
   align-items: center;
   gap: 6px;
   height: 100%;
-  /* Left padding matches right: pad + gap + close control. */
-  padding: 0 8px 0 calc(8px + 6px + 10.5px);
+  /* Left padding is 50% of the right-side space (pad + gap + close). */
+  padding: 0 8px 0 calc((8px + 6px + 10.5px) * 0.5);
   border: none;
+  border-top: 1px solid transparent;
+  border-left: 1px solid transparent;
+  border-right: 1px solid transparent;
   background: transparent;
   color: var(--interactive-medium-default);
   cursor: pointer;
@@ -36,6 +91,7 @@
   white-space: nowrap;
   outline: none;
   user-select: none;
+  box-sizing: border-box;
 }
 
 .editor-tab-label {
@@ -54,6 +110,15 @@
 .editor-tab-active {
   color: var(--interactive-medium-selected);
   font-weight: bold;
+  border-top-color: var(--neutral-trim-default);
+  border-left-color: var(--neutral-trim-default);
+  border-right-color: var(--neutral-trim-default);
+}
+
+/* Avoid doubling the vertical splitter on the first tab. */
+.editor-tab:first-child,
+.editor-tab-active:first-child {
+  border-left-color: transparent;
 }
 
 .editor-tab-active .editor-tab-label {
@@ -91,7 +156,8 @@
   background: var(--neutral-surface-highlighted);
 }
 
-.editor-tab:hover .editor-tab-close {
+.editor-tab:hover .editor-tab-close,
+.editor-tab-active .editor-tab-close {
   opacity: 1;
   visibility: visible;
 }

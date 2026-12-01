@@ -40,11 +40,13 @@ it('BUFFER_SELECT opens an ephemeral tab and replaces it on the next select', ()
   expect(state.tabs.size).toBe(1);
   expect(state.tabs.getIn([0, 'pinned'])).toBe(false);
   expect(state.activeBuffer).toBe('/api/v1/dust/code/a.lua');
+  expect(state.activeNode).toBe('/api/v1/dust/code/a.lua');
 
   state = scripts(state, { type: BUFFER_SELECT, resource: '/api/v1/dust/code/b.lua' });
   expect(state.tabs.size).toBe(1);
   expect(state.tabs.getIn([0, 'resource'])).toBe('/api/v1/dust/code/b.lua');
   expect(state.activeBuffer).toBe('/api/v1/dust/code/b.lua');
+  expect(state.activeNode).toBe('/api/v1/dust/code/b.lua');
 });
 
 it('TAB_PIN and TAB_CLOSE keep the buffer map intact', () => {
