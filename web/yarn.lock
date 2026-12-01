@@ -2310,10 +2310,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"immutable@npm:^3.8.2":
-  version: 3.8.3
-  resolution: "immutable@npm:3.8.3"
-  checksum: 10c0/bafa7b8371b7622bc3d128cd9e6bba3a654b968f09a237929629f43ac26f7e974a5879cd38baad0c26f6f0628753968611bf832add7bf0c44d647bf4306a2988
+"immutable@npm:^5.2.1":
+  version: 5.2.1
+  resolution: "immutable@npm:5.2.1"
+  checksum: 10c0/022957e6fa4ffcdd635bbede11ef216e2e0d90bc13064d3b9eca9f979ccadec6a42a285e292cc1c7adcaa824ecef5428c5435ac9fd75d2cab598bf30a606936b
   languageName: node
   linkType: hard
 
@@ -2702,7 +2702,7 @@ __metadata:
     "@vitejs/plugin-react": "npm:^6.0.4"
     classname: "npm:^0.0.0"
     history: "npm:^4.7.2"
-    immutable: "npm:^3.8.2"
+    immutable: "npm:^5.2.1"
     jsdom: "npm:^31.0.1"
     macaddress: "npm:^0.2.9"
     monaco-editor: "npm:0.52.2"

@@ -21,7 +21,7 @@
     "@vitejs/plugin-react": "^6.0.4",
     "classname": "^0.0.0",
     "history": "^4.7.2",
-    "immutable": "^3.8.2",
+    "immutable": "^5.2.1",
     "macaddress": "^0.2.9",
     "monaco-editor": "0.52.2",
     "monaco-emacs": "^0.3.0",
