@@ -5,10 +5,7 @@ import CatalogList from './components/catalog-list';
 import ProjectList from './components/project-list';
 
 import ModalContent from './modal-content';
-// import IconButton from './icon-button';
-// import { ICONS } from './svg-icons';
-
-import { orderResultsByProjectName } from './model/project-actions';
+import UpdateAllDialog from './components/update-all-dialog';
 
 import './project-activity.css';
 import ModalProgress from './modal-progress';
@@ -174,102 +171,18 @@ class ProjectActivity extends Component {
     return content;
   };
 
-  updateSummaryModalContent = (successArr, failureArr) => {
-    let success;
-    if (successArr && successArr.length) {
-      success = (
-        <div>
-          <span className="project-activity-update-modal-section-header">Updated</span>
-          <br />
-          <br />
-          <table>
-            <tbody>
-              {successArr.map((e) => (
-                <tr>
-                  <td>{e.name}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <br />
-          <span className="supporting">{SYSTEM_RESTART_RECOMMENDATION}</span>
-          <br />
-          <br />
-        </div>
-      );
-    } else {
-      success = (
-        <div>
-          <span className="project-activity-update-modal-section-header">No updates</span>
-          <br />
-          <br />
-          <span className="project-activity-update-modal-section-message">
-            The latest versions are already installed
-          </span>
-          <br />
-          <br />
-        </div>
-      );
-    }
-
-    let failure;
-    if (failureArr && failureArr.length) {
-      failure = (
-        <div>
-          <span className="project-activity-update-modal-section-header">Failed</span>
-          <br />
-          <br />
-          <table>
-            <tbody>
-              {failureArr.map((e) => (
-                <tr>
-                  <td style={{ width: '100px' }}>{e.name}</td>
-                  <td style={{ width: 'auto' }}>{e.failureResult.error}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      );
-    }
-
-    return (
-      <ModalContent buttonAction={this.modalDismiss} confirmOnly>
-        {success}
-        {failure}
-      </ModalContent>
-    );
-  };
-
   handleUpdateAllAction = (projectList) => {
     const modalCompletion = (choice) => {
       if (choice === 'ok') {
-        this.props.updateAllProjects(
-          projectList,
-          // completion callback
-          (successArr, failureArr) => {
-            let success = successArr;
-            let failure = failureArr;
-            if (successArr) {
-              success = [...successArr]
-                .sort(orderResultsByProjectName)
-                .filter((response) => response.successResult.updated);
-            }
-            if (failureArr) {
-              failure = [...failureArr].sort(orderResultsByProjectName);
-            }
-            this.props.getProjectSummary();
-            this.props.refreshCodeDir();
-            this.props.showModal(this.updateSummaryModalContent(success, failure));
-          },
-        );
-
         this.props.showModal(
-          <ModalContent
-            message="Updating all projects"
-            supporting="Please wait..."
-            buttonAction={this.modalDismiss}
-            confirmOnly
+          <UpdateAllDialog
+            projects={projectList}
+            updateAllProjects={this.props.updateAllProjects}
+            onBatchSettled={() => {
+              this.props.getProjectSummary();
+              this.props.refreshCodeDir();
+            }}
+            onDismiss={this.modalDismiss}
           />,
         );
       } else {

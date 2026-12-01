@@ -1,5 +1,6 @@
 import { fromJS } from 'immutable';
 import API from '../api';
+import { runWithConcurrency, UPDATE_ALL_CONCURRENCY } from './update-all-pool';
 
 export const CATALOG_SUMMARY_REQUEST = 'CATALOG_SUMMARY_REQUEST';
 export const CATALOG_SUMMARY_SUCCESS = 'CATALOG_SUMMARY_SUCCESS';
@@ -301,33 +302,67 @@ export const installProject = (catalog, name, onSuccess, onFailure) => (dispatch
 
 export const orderResultsByProjectName = (a, b) => a.name.localeCompare(b.name);
 
-export const updateAllProjects = (projects, onComplete) => (dispatch) => {
+export const updateAllProjects = (projects, onProgress, onComplete) => (dispatch) => {
   const successArr = [];
   const failureArr = [];
-  const requestsArr = [];
-  projects.forEach(({ url, name }) => {
-    dispatch(projectUpdateRequest(url, name));
-    const promise = new Promise((resolve) => {
-      API.updateProject(
-        url,
-        (successResult) => {
-          successArr.push({ successResult, url, name });
-          resolve('resolved');
-        },
-        (failureResult) => {
+
+  const reportProgress = (progress) => {
+    if (onProgress) {
+      onProgress({
+        ...progress,
+        failures: failureArr.map(({ name, failureResult }) => ({
+          name,
+          error: failureResult.error,
+        })),
+      });
+    }
+  };
+
+  const { cancel, done } = runWithConcurrency({
+    items: projects,
+    concurrency: UPDATE_ALL_CONCURRENCY,
+    onProgress: reportProgress,
+    runItem: (project, signal) => {
+      const { url, name } = project;
+      dispatch(projectUpdateRequest(url, name));
+      return new Promise((resolve) => {
+        API.updateProject(
+          url,
+          (successResult) => {
+            successArr.push({ successResult, url, name });
+            dispatch(projectUpdateSuccess(url, name));
+            resolve('success');
+          },
+          (failureResult) => {
+            failureArr.push({ failureResult, url, name });
+            dispatch(projectUpdateFailure(failureResult, url, name));
+            resolve('failure');
+          },
+          signal,
+        ).catch((err) => {
+          if (err && err.name === 'AbortError') {
+            // Clear mutating entry without recording a failure.
+            dispatch(projectUpdateSuccess(url, name));
+            resolve('aborted');
+            return;
+          }
+          const failureResult = { error: err && err.message ? err.message : String(err) };
           failureArr.push({ failureResult, url, name });
-          resolve('resolved');
-        },
-      );
-    });
-    requestsArr.push(promise);
+          dispatch(projectUpdateFailure(failureResult, url, name));
+          resolve('failure');
+        });
+      });
+    },
   });
-  Promise.all(requestsArr).then((_) => {
+
+  done.then(({ cancelled }) => {
     dispatch(projectUpdateAllComplete(successArr, failureArr));
     if (onComplete) {
-      onComplete(successArr, failureArr);
+      onComplete(successArr, failureArr, { cancelled });
     }
   });
+
+  return cancel;
 };
 
 export const updateProject = (project, name, onSuccess, onFailure) => (dispatch) => {

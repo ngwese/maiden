@@ -62,9 +62,8 @@ const mapDispatchToProps = (dispatch) => ({
   installProject: (catalogURL, name, onSuccess, onFailure) => {
     dispatch(installProject(catalogURL, name, onSuccess, onFailure));
   },
-  updateAllProjects: (projectList, onSuccess, onFailure) => {
-    dispatch(updateAllProjects(projectList, onSuccess, onFailure));
-  },
+  updateAllProjects: (projectList, onProgress, onComplete) =>
+    dispatch(updateAllProjects(projectList, onProgress, onComplete)),
   updateProject: (projectURL, name, onSuccess, onFailure) => {
     dispatch(updateProject(projectURL, name, onSuccess, onFailure));
   },

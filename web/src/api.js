@@ -261,10 +261,10 @@ class API {
     });
   }
 
-  static updateProject(projectURL, onSuccess, onFailure) {
+  static updateProject(projectURL, onSuccess, onFailure, signal) {
     // FIXME: this really shouldn't be a GET verb
     const url = `${projectURL}?update=`;
-    return fetch(url, { method: 'GET' }).then((response) => {
+    return fetch(url, { method: 'GET', signal }).then((response) => {
       const cb = response.ok ? onSuccess : onFailure;
       response.json().then((body) => {
         cb(body);
