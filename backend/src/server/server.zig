@@ -17,7 +17,6 @@ pub const Options = struct {
     port: u16 = 5000,
     fd: i32 = 0,
     /// Listening socket for HTTPS (systemd fd 4 / port 443). Zero means no TLS listener.
-    /// Accepted and held open here; TLS termination is added in a later stage.
     tls_fd: i32 = 0,
     version: []const u8,
 };
@@ -67,6 +66,10 @@ pub const App = struct {
 };
 
 /// Serve HTTP until the process exits. Listens on `opts.port`, or on `opts.fd` when it is non-zero.
+/// With `--tls-fd`, also terminates TLS onto a private unix socket that a second httpz serves.
+///
+/// TLS termination is handled outside httpz since it does not support TLS at the time this was written.
+/// See `tls/front.zig` for the details.
 pub fn run(opts: Options) !void {
     const io = opts.io;
     var app = App{
@@ -90,27 +93,25 @@ pub fn run(opts: Options) !void {
     log.info("  data: {s}", .{opts.cfg.dust_path});
     log.info("   doc: {s}", .{opts.cfg.doc_path});
 
-    // When systemd passes a 443 listen fd, mint (or refresh) the device CA/leaf
-    // before any accept and load them into a tls.zig CertKeyPair. A failed mint
-    // closes the fd so we never serve cleartext on 443. Accept/handshake is a
-    // later stage.
     var tls_fd: i32 = opts.tls_fd;
     var tls_material: ?tls.certs.Material = null;
     defer if (tls_material) |*m| m.deinit();
 
+    var https_sock_path: ?[]u8 = null;
+    defer if (https_sock_path) |p| {
+        Io.Dir.deleteFileAbsolute(io, p) catch {};
+        opts.allocator.free(p);
+    };
+    var https_listen_fd: ?std.posix.fd_t = null;
+    defer if (https_listen_fd) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    var front_ctx: ?tls.front.Context = null;
+
     if (tls_fd > 0) {
         fsx.setCloexec(@intCast(tls_fd));
-        tls_material = prepareTls(opts.allocator, io, tls_fd) catch |err| blk: {
-            log.err("tls: disabled ({s})", .{@errorName(err)});
-            _ = std.c.close(@intCast(tls_fd));
-            tls_fd = 0;
-            break :blk null;
-        };
-        if (tls_material) |m| {
-            log.info("   tls: fd {d} (ca {s})", .{ tls_fd, m.ca_crt_path });
-        } else {
-            log.info("   tls: off", .{});
-        }
+        enableTls(opts, &app, &tls_fd, &tls_material, &https_sock_path, &https_listen_fd, &front_ctx);
     } else {
         log.info("   tls: off", .{});
     }
@@ -125,6 +126,47 @@ pub fn run(opts: Options) !void {
     var bg = try io.concurrent(backgroundCatalogUpdate, .{&app});
     defer bg.cancel(io);
 
+    // --- Private HTTPS backend (unix) ---
+    // Only reached after tls/front.zig terminates TLS on --tls-fd and splices
+    // cleartext here. Same App + registerRoutes as the public server today
+    // (redirect / CA / auth gating land in later stages and will diverge).
+    // https_server must outlive the concurrent task that calls listen().
+    var https_server_storage: ?HttpzServer = null;
+    defer if (https_server_storage) |*s| s.deinit();
+
+    var https_fut: ?Io.Future(void) = null;
+    defer if (https_fut) |*f| f.cancel(io);
+    var front_fut: ?Io.Future(void) = null;
+    defer if (front_fut) |*f| f.cancel(io);
+
+    if (front_ctx != null and https_listen_fd != null) {
+        // listen_fd is already a bound unix socket. Do not pass `.unix` here:
+        // httpz Config.Address.toPosix deletes that path before listen.
+        https_server_storage = try buildHttpServer(&app, .{
+            .address = .localhost(0),
+            .listen_fd = https_listen_fd.?,
+            .workers = .{ .count = 1, .max_conn = 64, .min_conn = 8 },
+            .thread_pool = .{ .count = 4 },
+            .request = .{ .lazy_read_size = 64 * 1024, .max_multiform_count = 0 },
+            .timeout = .{ .keepalive = 75 },
+        });
+        https_fut = try io.concurrent(listenHttpz, .{&https_server_storage.?});
+        // Public TLS listener (port 443 / --tls-fd): accept + handshake only;
+        // HTTP routes are not handled here — bytes go to https_server above.
+        front_fut = try io.concurrent(tls.front.acceptLoop, .{&front_ctx.?});
+    }
+
+    // --- Public cleartext HTTP server ---
+    // Port 80 / --fd / --port. Serves the same registerRoutes table. Later:
+    // non-loopback peers redirect to https; loopback stays on this instance.
+    var http_server = try buildHttpServer(&app, cleartextConfig(opts));
+    defer http_server.deinit();
+    try http_server.listen();
+}
+
+const HttpzServer = httpz.Server(*App);
+
+fn cleartextConfig(opts: Options) httpz.Config {
     var http_config: httpz.Config = .{
         .address = .all(opts.port),
         .workers = .{
@@ -146,20 +188,83 @@ pub fn run(opts: Options) !void {
     if (opts.fd > 0) {
         http_config.listen_fd = opts.fd;
     }
-
-    var server = try httpz.Server(*App).init(io, opts.allocator, http_config, &app);
-    defer server.deinit();
-
-    const date_mw = try server.middleware(respond.DateHeader, .{ .io = io });
-    var router = try server.router(.{});
-    router.middlewares = &.{date_mw};
-    registerRoutes(router);
-
-    try server.listen();
+    return http_config;
 }
 
-fn prepareTls(allocator: std.mem.Allocator, io: Io, tls_fd: i32) !tls.certs.Material {
-    _ = tls_fd;
+/// Build an httpz server with the shared `registerRoutes` table.
+/// Used for both the public cleartext listener and the private TLS-backend unix listener.
+fn buildHttpServer(app: *App, http_config: httpz.Config) !HttpzServer {
+    var server = try HttpzServer.init(app.io, app.allocator, http_config, app);
+    errdefer server.deinit();
+    const date_mw = try server.middleware(respond.DateHeader, .{ .io = app.io });
+    const router = try server.router(.{ .middlewares = &.{date_mw} });
+    registerRoutes(router);
+    return server;
+}
+
+fn listenHttpz(server: *HttpzServer) void {
+    server.listen() catch |err| {
+        log.err("https backend listen: {s}", .{@errorName(err)});
+    };
+}
+
+/// Mint certs, bind the private unix listener, and fill `front_ctx`. On any
+/// failure, closes the 443 fd and leaves cleartext-only service running.
+fn enableTls(
+    opts: Options,
+    app: *App,
+    tls_fd: *i32,
+    tls_material: *?tls.certs.Material,
+    https_sock_path: *?[]u8,
+    https_listen_fd: *?std.posix.fd_t,
+    front_ctx: *?tls.front.Context,
+) void {
+    _ = app;
+    const io = opts.io;
+    const material = prepareTls(opts.allocator, io) catch |err| {
+        log.err("tls: disabled ({s})", .{@errorName(err)});
+        disableTlsFd(tls_fd);
+        return;
+    };
+    tls_material.* = material;
+
+    const sock_path = tls.front.resolveSockPath(opts.allocator) catch |err| {
+        log.err("tls: sock path ({s}); closing 443", .{@errorName(err)});
+        disableTlsFd(tls_fd);
+        tls_material.*.?.deinit();
+        tls_material.* = null;
+        return;
+    };
+    https_sock_path.* = sock_path;
+
+    const listen_fd = tls.front.bindPrivateListener(io, sock_path) catch |err| {
+        log.err("tls: private listen {s}: {s}; closing 443", .{ sock_path, @errorName(err) });
+        disableTlsFd(tls_fd);
+        tls_material.*.?.deinit();
+        tls_material.* = null;
+        return;
+    };
+    https_listen_fd.* = listen_fd;
+    fsx.setCloexec(listen_fd);
+
+    front_ctx.* = .{
+        .allocator = opts.allocator,
+        .io = io,
+        .listen_fd = @intCast(tls_fd.*),
+        .sock_path = sock_path,
+        .auth = &tls_material.*.?.auth,
+    };
+    log.info("   tls: fd {d} -> {s}", .{ tls_fd.*, sock_path });
+}
+
+fn disableTlsFd(tls_fd: *i32) void {
+    if (tls_fd.* > 0) {
+        _ = std.c.close(@intCast(tls_fd.*));
+        tls_fd.* = 0;
+    }
+}
+
+fn prepareTls(allocator: std.mem.Allocator, io: Io) !tls.certs.Material {
     const dir = try tls.certs.defaultDir(allocator);
     defer allocator.free(dir);
     return try tls.certs.ensure(allocator, io, dir);
@@ -206,7 +311,10 @@ fn deviceStats(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
     });
 }
 
+/// Shared route table for both httpz instances (public cleartext and private TLS backend).
 fn registerRoutes(router: anytype) void {
+    // --- Public + private (shared) ---
+
     // Root redirect
     router.all("/", methodNotAllowed, .{});
     router.get("/", static.redirectRoot, .{});

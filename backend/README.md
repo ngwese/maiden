@@ -46,9 +46,12 @@ leaves TLS off.
 with `--tls-fd`, maiden mints an RSA 2048 device CA plus leaf under
 `$MAIDEN_TLS_DIR` or `$HOME/.local/share/maiden/tls` using OpenSSL via Zig 0.17
 Translate-C (`tls/openssl_shim.h` → `tls/mint.zig`, linked `libcrypto`), then
-loads the PEMs with [ianic/tls.zig](https://github.com/ianic/tls.zig) for the
-TLS 1.3 server path. a hostname change regenerates only the leaf. a failed mint
-closes the 443 fd instead of serving cleartext on it.
+terminates TLS 1.3 with [ianic/tls.zig](https://github.com/ianic/tls.zig) and
+splices cleartext to a mode-`0600` unix socket (`/run/norns/maiden-https.sock`,
+or `$MAIDEN_HTTPS_SOCK` / `$TMPDIR` on macOS) served by a second httpz instance.
+that private backend is not treated as loopback. a hostname change regenerates
+only the leaf. a failed mint or listen closes the 443 fd instead of serving
+cleartext on it.
 
 native macOS builds pick up Homebrew `openssl@3`. cross builds need a target
 OpenSSL prefix: run `./scripts/fetch-arm-openssl.sh` once to unpack Debian
