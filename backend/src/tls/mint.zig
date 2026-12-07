@@ -320,6 +320,41 @@ pub fn generateLeaf(
     };
 }
 
+/// SHA-256 fingerprint of a PEM certificate as uppercase colon-separated hex
+/// (`AB:CD:...`), matching typical browser / `openssl x509 -fingerprint` output.
+pub fn sha256Fingerprint(allocator: std.mem.Allocator, cert_pem: []const u8) ![]u8 {
+    try ensureInit();
+
+    const bio = c.BIO_new_mem_buf(cert_pem.ptr, @intCast(cert_pem.len)) orelse {
+        setErr("BIO_new_mem_buf fingerprint");
+        return error.CertMintFailed;
+    };
+    defer _ = c.BIO_free_all(bio);
+
+    const cert = c.PEM_read_bio_X509(bio, null, null, null) orelse {
+        setOpenSslErr("PEM_read_bio_X509 fingerprint");
+        return error.CertMintFailed;
+    };
+    defer c.X509_free(cert);
+
+    var md: [32]u8 = undefined;
+    var md_len: c_uint = 0;
+    if (c.X509_digest(cert, c.EVP_sha256(), &md, &md_len) != 1 or md_len != 32) {
+        setOpenSslErr("X509_digest");
+        return error.CertMintFailed;
+    }
+
+    var out = try allocator.alloc(u8, 32 * 3 - 1);
+    errdefer allocator.free(out);
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const o = i * 3;
+        _ = std.fmt.bufPrint(out[o .. o + 2], "{X:0>2}", .{md[i]}) catch unreachable;
+        if (i + 1 < 32) out[o + 2] = ':';
+    }
+    return out;
+}
+
 /// Build OpenSSL SAN value: DNS:hostname[,DNS:hostname.local][,IP:...] for non-loopback IPv4.
 pub fn buildSans(allocator: std.mem.Allocator, hostname: []const u8) ![]u8 {
     var list: std.ArrayList(u8) = .empty;

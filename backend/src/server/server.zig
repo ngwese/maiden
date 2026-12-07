@@ -29,6 +29,8 @@ pub const App = struct {
     cfg: *config.Config,
     version: []const u8,
     cache: catalog.Cache,
+    /// Absolute path to `ca.crt` when TLS material is loaded (CA URL handler).
+    ca_crt_path: ?[]const u8 = null,
 
     pub fn deinit(self: *App) void {
         self.cache.deinit();
@@ -162,7 +164,7 @@ pub fn run(opts: Options) !void {
     // --- Public cleartext HTTP server ---
     // Port 80 / --fd / --port. Loopback peers keep cleartext; when TLS is up,
     // non-loopback peers get a 301 to https (see redirect.zig). The CA path
-    // stays exempt so in can served before the client trusts HTTPS.
+    // stays exempt so it can be served before the client trusts HTTPS.
     var http_server = try buildHttpServer(
         &app,
         cleartextConfig(opts),
@@ -248,7 +250,6 @@ fn enableTls(
     https_listen_fd: *?std.posix.fd_t,
     front_ctx: *?tls.front.Context,
 ) void {
-    _ = app;
     const io = opts.io;
     const material = prepareTls(opts.allocator, io) catch |err| {
         log.err("tls: disabled ({s})", .{@errorName(err)});
@@ -256,10 +257,12 @@ fn enableTls(
         return;
     };
     tls_material.* = material;
+    app.ca_crt_path = material.ca_crt_path;
 
     const sock_path = tls.front.resolveSockPath(opts.allocator) catch |err| {
         log.err("tls: sock path ({s}); closing 443", .{@errorName(err)});
         disableTlsFd(tls_fd);
+        app.ca_crt_path = null;
         tls_material.*.?.deinit();
         tls_material.* = null;
         return;
@@ -269,6 +272,7 @@ fn enableTls(
     const listen_fd = tls.front.bindPrivateListener(io, sock_path) catch |err| {
         log.err("tls: private listen {s}: {s}; closing 443", .{ sock_path, @errorName(err) });
         disableTlsFd(tls_fd);
+        app.ca_crt_path = null;
         tls_material.*.?.deinit();
         tls_material.* = null;
         return;
@@ -340,9 +344,30 @@ fn deviceStats(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
     });
 }
 
+/// GET /.well-known/norns-ca.crt — device CA PEM for browsers that do not trust it yet.
+/// Served on cleartext (redirect-exempt) and on the TLS backend.
+fn nornsCa(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const path = app.ca_crt_path orelse {
+        try respond.notFound(req, res, "not found");
+        return;
+    };
+    const pem = fsx.readFileAlloc(req.arena, path, 64 * 1024) catch {
+        try respond.err(res, .internal_server_error, "failed reading ca");
+        return;
+    };
+    res.setStatus(.ok);
+    res.header("Content-Type", "application/x-x509-ca-cert");
+    res.header("Cache-Control", "no-store");
+    res.body = pem;
+}
+
 /// Shared route table for both httpz instances (public cleartext and private TLS backend).
 fn registerRoutes(router: anytype) void {
     // --- Public + private (shared) ---
+
+    // Device CA (cleartext stays redirect-exempt; also available over TLS)
+    router.all(redirect.ca_path, methodNotAllowed, .{});
+    router.get(redirect.ca_path, nornsCa, .{});
 
     // Root redirect
     router.all("/", methodNotAllowed, .{});

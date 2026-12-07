@@ -56,7 +56,10 @@ cleartext on it.
 when TLS is active, the cleartext listener redirects non-loopback peers with
 `301` to `https://` (Host allowed only for this device's hostname,
 `hostname.local`, or a local interface IP; otherwise `hostname.local`). loopback
-and `/.well-known/norns-ca.crt` stay on cleartext.
+stays on cleartext. `GET /.well-known/norns-ca.crt` returns the device CA PEM
+(`application/x-x509-ca-cert`, no-store) on both cleartext and HTTPS without a
+redirect. a `leaf.sha256` fingerprint file is written next to the certs for the
+norns system menu.
 
 native macOS builds pick up Homebrew `openssl@3`. cross builds need a target
 OpenSSL prefix: run `./scripts/fetch-arm-openssl.sh` once to unpack Debian

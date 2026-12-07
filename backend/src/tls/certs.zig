@@ -10,6 +10,7 @@ const ca_key_name = "ca.key";
 const ca_crt_name = "ca.crt";
 const leaf_key_name = "leaf.key";
 const leaf_crt_name = "leaf.crt";
+const leaf_fp_name = "leaf.sha256";
 const hostname_name = "hostname";
 
 pub const Material = struct {
@@ -106,6 +107,12 @@ pub fn ensure(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !Materi
         }
     }
 
+    const leaf_fp_path = try std.fs.path.join(allocator, &.{ dir, leaf_fp_name });
+    defer allocator.free(leaf_fp_path);
+    writeLeafFingerprint(allocator, leaf_crt_path, leaf_fp_path) catch |err| {
+        log.warn("tls: write leaf fingerprint: {s} ({s})", .{ @errorName(err), mint.lastError() });
+    };
+
     var auth = try tls_lib.config.CertKeyPair.fromFilePathAbsolute(allocator, io, leaf_crt_path, leaf_key_path);
     errdefer auth.deinit(allocator);
 
@@ -163,6 +170,16 @@ fn writeHostnameFile(allocator: std.mem.Allocator, path: []const u8, hostname: [
     fsx.syncFile(file);
 }
 
+fn writeLeafFingerprint(allocator: std.mem.Allocator, leaf_crt_path: []const u8, fp_path: []const u8) !void {
+    const pem = try fsx.readFileAlloc(allocator, leaf_crt_path, 64 * 1024);
+    defer allocator.free(pem);
+    const fp = try mint.sha256Fingerprint(allocator, pem);
+    defer allocator.free(fp);
+    const body = try std.fmt.allocPrint(allocator, "{s}\n", .{fp});
+    defer allocator.free(body);
+    try writePemAtomic(allocator, fp_path, body, .fromMode(0o644));
+}
+
 fn createFileMode(path: []const u8, permissions: std.Io.File.Permissions) !std.Io.File {
     const opts: std.Io.Dir.CreateFileOptions = .{ .permissions = permissions };
     if (std.fs.path.isAbsolute(path)) {
@@ -208,6 +225,12 @@ test "ensure mints ca and leaf" {
     try std.testing.expect(fsx.accessExists(material.ca_key_path));
     try std.testing.expect(fsx.accessExists(material.leaf_crt_path));
     try std.testing.expect(fsx.accessExists(material.leaf_key_path));
+    const fp_path = try std.fs.path.join(allocator, &.{ dir, leaf_fp_name });
+    defer allocator.free(fp_path);
+    try std.testing.expect(fsx.accessExists(fp_path));
+    const fp = try fsx.readFileAlloc(allocator, fp_path, 256);
+    defer allocator.free(fp);
+    try std.testing.expect(std.mem.indexOfScalar(u8, fp, ':') != null);
 
     var material2 = try ensure(allocator, io, dir);
     defer material2.deinit();
