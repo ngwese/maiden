@@ -26,6 +26,14 @@
             .url = "git+https://github.com/ngwese/http.zig#fa94d390903ebed7b19768a371fade5ba16e3fc4",
             .hash = "httpz-0.0.0-PNVzrC95CQAgY7y20mDOZmCGXs3w8BKz9U7uqeWyM1nm",
         },
+        .tls = .{
+            .url = "git+https://github.com/ianic/tls.zig?ref=main#bd22bcb73f423389441a1de80bf031ef1b623cce",
+            .hash = "tls-0.1.0-ER2e0l6qBgDEYo6RBkVZw5UrxOqtI6-OqLwyFJvEr3RK",
+        },
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
+            .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
+        },
     },
     .paths = .{
         "build.zig",

@@ -5,6 +5,7 @@ const log = std.log.scoped(.server);
 const config = @import("../common/config.zig");
 const catalog = @import("../catalog.zig");
 const fsx = @import("../common/fsx.zig");
+const tls = @import("../tls.zig");
 const respond = @import("respond.zig");
 const static = @import("static.zig");
 const handlers = @import("handlers.zig");
@@ -85,20 +86,33 @@ pub fn run(opts: Options) !void {
 
     log.info("maiden: {s}", .{opts.version});
     log.info("  http: {s}", .{http_location});
-    if (opts.tls_fd > 0) {
-        log.info("   tls: fd {d}", .{opts.tls_fd});
-    } else {
-        log.info("   tls: off", .{});
-    }
     log.info("   app: {s}", .{opts.cfg.web_path});
     log.info("  data: {s}", .{opts.cfg.dust_path});
     log.info("   doc: {s}", .{opts.cfg.doc_path});
 
-    // Keep the systemd-passed TLS listen fd open for the process lifetime. Closing
-    // it would make port 443 unavailable until the socket unit restarts. Accepting
-    // and terminating TLS on this fd lands in a later stage.
-    if (opts.tls_fd > 0) {
-        fsx.setCloexec(@intCast(opts.tls_fd));
+    // When systemd passes a 443 listen fd, mint (or refresh) the device CA/leaf
+    // before any accept and load them into a tls.zig CertKeyPair. A failed mint
+    // closes the fd so we never serve cleartext on 443. Accept/handshake is a
+    // later stage.
+    var tls_fd: i32 = opts.tls_fd;
+    var tls_material: ?tls.certs.Material = null;
+    defer if (tls_material) |*m| m.deinit();
+
+    if (tls_fd > 0) {
+        fsx.setCloexec(@intCast(tls_fd));
+        tls_material = prepareTls(opts.allocator, io, tls_fd) catch |err| blk: {
+            log.err("tls: disabled ({s})", .{@errorName(err)});
+            _ = std.c.close(@intCast(tls_fd));
+            tls_fd = 0;
+            break :blk null;
+        };
+        if (tls_material) |m| {
+            log.info("   tls: fd {d} (ca {s})", .{ tls_fd, m.ca_crt_path });
+        } else {
+            log.info("   tls: off", .{});
+        }
+    } else {
+        log.info("   tls: off", .{});
     }
 
     app.cache.lock(io);
@@ -142,6 +156,13 @@ pub fn run(opts: Options) !void {
     registerRoutes(router);
 
     try server.listen();
+}
+
+fn prepareTls(allocator: std.mem.Allocator, io: Io, tls_fd: i32) !tls.certs.Material {
+    _ = tls_fd;
+    const dir = try tls.certs.defaultDir(allocator);
+    defer allocator.free(dir);
+    return try tls.certs.ensure(allocator, io, dir);
 }
 
 fn backgroundCatalogUpdate(app: *App) void {

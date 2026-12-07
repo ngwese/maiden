@@ -43,6 +43,18 @@ passes them as file descriptors 3 and 4. the unit starts the server with
 `--fd 3 --tls-fd 4`. a developer run with only `--port` serves cleartext and
 leaves TLS off.
 
+with `--tls-fd`, maiden mints an RSA 2048 device CA plus leaf under
+`$MAIDEN_TLS_DIR` or `$HOME/.local/share/maiden/tls` using OpenSSL via Zig 0.17
+Translate-C (`tls/openssl_shim.h` → `tls/mint.zig`, linked `libcrypto`), then
+loads the PEMs with [ianic/tls.zig](https://github.com/ianic/tls.zig) for the
+TLS 1.3 server path. a hostname change regenerates only the leaf. a failed mint
+closes the 443 fd instead of serving cleartext on it.
+
+native macOS builds pick up Homebrew `openssl@3`. cross builds need a target
+OpenSSL prefix: run `./scripts/fetch-arm-openssl.sh` once to unpack Debian
+Bullseye armhf and Trixie aarch64 trees under `vendor/openssl/`, then either
+pass `-Dopenssl-prefix=...` or rely on those vendor paths being auto-detected.
+
 built-in TUI REPL (replaces the external `maiden-repl` binary). Websocket
 endpoints are loaded from `{--api}/maiden/repl-endpoints.json` (`maiden_app_location`
 is replaced with the API host):

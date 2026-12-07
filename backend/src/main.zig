@@ -42,4 +42,5 @@ test {
     _ = @import("catalog.zig");
     _ = @import("project.zig");
     _ = @import("server.zig");
+    _ = @import("tls.zig");
 }
