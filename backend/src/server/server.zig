@@ -15,6 +15,9 @@ pub const Options = struct {
     cfg: *config.Config,
     port: u16 = 5000,
     fd: i32 = 0,
+    /// Listening socket for HTTPS (systemd fd 4 / port 443). Zero means no TLS listener.
+    /// Accepted and held open here; TLS termination is added in a later stage.
+    tls_fd: i32 = 0,
     version: []const u8,
 };
 
@@ -82,9 +85,21 @@ pub fn run(opts: Options) !void {
 
     log.info("maiden: {s}", .{opts.version});
     log.info("  http: {s}", .{http_location});
+    if (opts.tls_fd > 0) {
+        log.info("   tls: fd {d}", .{opts.tls_fd});
+    } else {
+        log.info("   tls: off", .{});
+    }
     log.info("   app: {s}", .{opts.cfg.web_path});
     log.info("  data: {s}", .{opts.cfg.dust_path});
     log.info("   doc: {s}", .{opts.cfg.doc_path});
+
+    // Keep the systemd-passed TLS listen fd open for the process lifetime. Closing
+    // it would make port 443 unavailable until the socket unit restarts. Accepting
+    // and terminating TLS on this fd lands in a later stage.
+    if (opts.tls_fd > 0) {
+        fsx.setCloexec(@intCast(opts.tls_fd));
+    }
 
     app.cache.lock(io);
     _ = app.cache.refresh(app.cfg) catch |err| blk: {

@@ -38,6 +38,11 @@ zig build -Dtarget=arm-linux-gnueabihf.2.31 -Doptimize=ReleaseSafe
 ./zig-out/bin/maiden server --debug --app ../web/build --data ~/dust
 ```
 
+on the norns image, systemd activates listening sockets for ports 80 and 443 and
+passes them as file descriptors 3 and 4. the unit starts the server with
+`--fd 3 --tls-fd 4`. a developer run with only `--port` serves cleartext and
+leaves TLS off.
+
 built-in TUI REPL (replaces the external `maiden-repl` binary). Websocket
 endpoints are loaded from `{--api}/maiden/repl-endpoints.json` (`maiden_app_location`
 is replaced with the API host):

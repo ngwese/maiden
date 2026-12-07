@@ -9,6 +9,7 @@ pub const params = clap.parseParamsComptime(
     \\-h, --help          help for server
     \\    --port <u16>    HTTP port (default 5000)
     \\    --fd <i32>      file descriptor on which to serve HTTP (overrides --port)
+    \\    --tls-fd <i32>  file descriptor for TLS (HTTPS); systemd passes port 443 as fd 4
     \\    --data <str>    path to user data directory (dust) (default "data/")
     \\    --app <str>     path to maiden web app directory (default "app/")
     \\    --doc <str>     path to norns lua docs (default "doc/")
@@ -52,6 +53,7 @@ pub fn run(
         .cfg = &cfg,
         .port = res.args.port orelse 5000,
         .fd = res.args.fd orelse 0,
+        .tls_fd = res.args.@"tls-fd" orelse 0,
         .version = common.versionString(),
     });
 }
