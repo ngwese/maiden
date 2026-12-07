@@ -5,9 +5,6 @@ catalogs/
 # glide project dependencies
 vendor/
 
-# Debian OpenSSL trees from backend/scripts/fetch-arm-openssl.sh
-backend/vendor/openssl/
-
 # executables
 maiden
 backend/.zig-cache/

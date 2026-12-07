@@ -2,7 +2,6 @@ const std = @import("std");
 const posix = std.posix;
 const tls_lib = @import("tls");
 const fsx = @import("../common/fsx.zig");
-const mint = @import("mint.zig");
 
 const log = std.log.scoped(.tls);
 
@@ -13,6 +12,10 @@ const leaf_crt_name = "leaf.crt";
 const leaf_fp_name = "leaf.sha256";
 const hostname_name = "hostname";
 
+/// Embedded openssl(1) helper. Override at runtime with `MAIDEN_ENSURE_TLS`.
+const embedded_script = @embedFile("ensure-tls.sh");
+
+/// Collected TLS material for the device.
 pub const Material = struct {
     allocator: std.mem.Allocator,
     dir: []u8,
@@ -54,64 +57,58 @@ pub fn currentHostname(buf: *[posix.HOST_NAME_MAX]u8) ![]u8 {
 }
 
 /// Ensure `dir` holds a device CA and a leaf whose SAN matches this hostname.
-/// Creates both on first run. Rewrites only the leaf when the stored hostname differs.
+/// Shells out to `ensure-tls.sh` (openssl CLI). Creates both on first run;
+/// rewrites only the leaf when the stored hostname differs.
 /// Caller frees `Material` (including the loaded `auth` pair).
 pub fn ensure(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !Material {
     try fsx.makePath(dir);
+
+    const before_leaf = readOptional(allocator, try std.fs.path.join(allocator, &.{ dir, leaf_crt_name }));
+    defer if (before_leaf) |p| {
+        allocator.free(p.path);
+        allocator.free(p.body);
+    };
+
+    runEnsureScript(allocator, io, dir) catch |err| {
+        // Script failed: keep prior leaf if we still have one on disk.
+        const leaf_crt = try std.fs.path.join(allocator, &.{ dir, leaf_crt_name });
+        defer allocator.free(leaf_crt);
+        const leaf_key = try std.fs.path.join(allocator, &.{ dir, leaf_key_name });
+        defer allocator.free(leaf_key);
+        if (!(fsx.accessExists(leaf_crt) and fsx.accessExists(leaf_key))) {
+            return err;
+        }
+        log.err("tls: ensure-tls failed ({s}); keeping previous leaf", .{@errorName(err)});
+    };
 
     var host_buf: [posix.HOST_NAME_MAX]u8 = undefined;
     const hostname = try currentHostname(&host_buf);
 
     const ca_key_path = try std.fs.path.join(allocator, &.{ dir, ca_key_name });
-    defer allocator.free(ca_key_path);
+    errdefer allocator.free(ca_key_path);
     const ca_crt_path = try std.fs.path.join(allocator, &.{ dir, ca_crt_name });
-    defer allocator.free(ca_crt_path);
+    errdefer allocator.free(ca_crt_path);
     const leaf_key_path = try std.fs.path.join(allocator, &.{ dir, leaf_key_name });
-    defer allocator.free(leaf_key_path);
+    errdefer allocator.free(leaf_key_path);
     const leaf_crt_path = try std.fs.path.join(allocator, &.{ dir, leaf_crt_name });
-    defer allocator.free(leaf_crt_path);
-    const hostname_path = try std.fs.path.join(allocator, &.{ dir, hostname_name });
-    defer allocator.free(hostname_path);
+    errdefer allocator.free(leaf_crt_path);
 
-    const have_ca = fsx.accessExists(ca_key_path) and fsx.accessExists(ca_crt_path);
-    const have_leaf = fsx.accessExists(leaf_key_path) and fsx.accessExists(leaf_crt_path);
-    const stored_host = readHostnameFile(allocator, hostname_path) catch null;
-    defer if (stored_host) |h| allocator.free(h);
-    const host_changed = if (stored_host) |h| !std.mem.eql(u8, h, hostname) else true;
-
-    if (!have_ca) {
-        mintCa(allocator, ca_key_path, ca_crt_path) catch |err| {
-            log.err("tls: mint CA: {s} ({s})", .{ @errorName(err), mint.lastError() });
-            return err;
-        };
-        log.info("tls: created device CA in {s}", .{dir});
+    if (!(fsx.accessExists(ca_crt_path) and fsx.accessExists(ca_key_path) and
+        fsx.accessExists(leaf_crt_path) and fsx.accessExists(leaf_key_path)))
+    {
+        return error.CertMintFailed;
     }
 
-    if (!have_leaf or host_changed) {
-        if (mintLeaf(allocator, hostname, ca_key_path, leaf_key_path, leaf_crt_path)) |_| {
-            writeHostnameFile(allocator, hostname_path, hostname) catch |err| {
-                log.warn("tls: write hostname file: {s}", .{@errorName(err)});
-            };
-            if (have_leaf and host_changed) {
-                log.info("tls: hostname changed to {s}; regenerated leaf", .{hostname});
-            } else {
-                log.info("tls: created leaf for {s}", .{hostname});
+    if (before_leaf) |prev| {
+        if (fsx.readFileAlloc(allocator, leaf_crt_path, 64 * 1024)) |now| {
+            defer allocator.free(now);
+            if (!std.mem.eql(u8, prev.body, now)) {
+                log.info("tls: leaf updated for {s}", .{hostname});
             }
-        } else |err| {
-            if (have_leaf) {
-                log.err("tls: regenerate leaf failed ({s}); keeping previous leaf", .{@errorName(err)});
-            } else {
-                log.err("tls: mint leaf: {s} ({s})", .{ @errorName(err), mint.lastError() });
-                return err;
-            }
-        }
+        } else |_| {}
+    } else {
+        log.info("tls: created material in {s} for {s}", .{ dir, hostname });
     }
-
-    const leaf_fp_path = try std.fs.path.join(allocator, &.{ dir, leaf_fp_name });
-    defer allocator.free(leaf_fp_path);
-    writeLeafFingerprint(allocator, leaf_crt_path, leaf_fp_path) catch |err| {
-        log.warn("tls: write leaf fingerprint: {s} ({s})", .{ @errorName(err), mint.lastError() });
-    };
 
     var auth = try tls_lib.config.CertKeyPair.fromFilePathAbsolute(allocator, io, leaf_crt_path, leaf_key_path);
     errdefer auth.deinit(allocator);
@@ -120,64 +117,61 @@ pub fn ensure(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !Materi
         .allocator = allocator,
         .dir = try allocator.dupe(u8, dir),
         .hostname = try allocator.dupe(u8, hostname),
-        .ca_crt_path = try allocator.dupe(u8, ca_crt_path),
-        .ca_key_path = try allocator.dupe(u8, ca_key_path),
-        .leaf_crt_path = try allocator.dupe(u8, leaf_crt_path),
-        .leaf_key_path = try allocator.dupe(u8, leaf_key_path),
+        .ca_crt_path = ca_crt_path,
+        .ca_key_path = ca_key_path,
+        .leaf_crt_path = leaf_crt_path,
+        .leaf_key_path = leaf_key_path,
         .auth = auth,
     };
 }
 
-fn mintCa(allocator: std.mem.Allocator, key_path: []const u8, crt_path: []const u8) !void {
-    const pair = try mint.generateCa(allocator);
-    defer pair.deinit(allocator);
-    try writePemFile(key_path, pair.key_pem, .fromMode(0o600));
-    try writePemFile(crt_path, pair.cert_pem, .fromMode(0o644));
+const OptionalFile = struct { path: []u8, body: []u8 };
+
+fn readOptional(allocator: std.mem.Allocator, path: []u8) ?OptionalFile {
+    defer allocator.free(path);
+    const body = fsx.readFileAlloc(allocator, path, 64 * 1024) catch return null;
+    const path_dupe = allocator.dupe(u8, path) catch {
+        allocator.free(body);
+        return null;
+    };
+    return .{ .path = path_dupe, .body = body };
 }
 
-fn mintLeaf(
-    allocator: std.mem.Allocator,
-    hostname: []const u8,
-    ca_key_path: []const u8,
-    leaf_key_path: []const u8,
-    leaf_crt_path: []const u8,
-) !void {
-    const ca_pem = try fsx.readFileAlloc(allocator, ca_key_path, 64 * 1024);
-    defer allocator.free(ca_pem);
+fn runEnsureScript(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+    if (fsx.getenv("MAIDEN_ENSURE_TLS")) |override| {
+        return runScriptPath(allocator, io, override, dir);
+    }
 
-    const sans = try mint.buildSans(allocator, hostname);
-    defer allocator.free(sans);
+    const script_path = try std.fs.path.join(allocator, &.{ dir, ".ensure-tls.sh" });
+    defer allocator.free(script_path);
+    defer fsx.deleteFile(script_path) catch {};
 
-    const pair = try mint.generateLeaf(allocator, ca_pem, hostname, sans);
-    defer pair.deinit(allocator);
-    try writePemAtomic(allocator, leaf_key_path, pair.key_pem, .fromMode(0o600));
-    try writePemAtomic(allocator, leaf_crt_path, pair.cert_pem, .fromMode(0o644));
+    {
+        const file = try createFileMode(script_path, .fromMode(0o700));
+        defer fsx.closeFile(file);
+        try fsx.writeAll(file, embedded_script);
+        fsx.syncFile(file);
+    }
+
+    try runScriptPath(allocator, io, script_path, dir);
 }
 
-fn readHostnameFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const raw = try fsx.readFileAlloc(allocator, path, 512);
-    defer allocator.free(raw);
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    return try allocator.dupe(u8, trimmed);
-}
+fn runScriptPath(allocator: std.mem.Allocator, io: std.Io, script_path: []const u8, dir: []const u8) !void {
+    const result = try std.process.run(allocator, io, .{
+        .exe = .detect,
+        .argv = &.{ "sh", script_path, dir },
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
 
-fn writeHostnameFile(allocator: std.mem.Allocator, path: []const u8, hostname: []const u8) !void {
-    const body = try std.fmt.allocPrint(allocator, "{s}\n", .{hostname});
-    defer allocator.free(body);
-    const file = try createFileMode(path, .fromMode(0o644));
-    defer fsx.closeFile(file);
-    try fsx.writeAll(file, body);
-    fsx.syncFile(file);
-}
-
-fn writeLeafFingerprint(allocator: std.mem.Allocator, leaf_crt_path: []const u8, fp_path: []const u8) !void {
-    const pem = try fsx.readFileAlloc(allocator, leaf_crt_path, 64 * 1024);
-    defer allocator.free(pem);
-    const fp = try mint.sha256Fingerprint(allocator, pem);
-    defer allocator.free(fp);
-    const body = try std.fmt.allocPrint(allocator, "{s}\n", .{fp});
-    defer allocator.free(body);
-    try writePemAtomic(allocator, fp_path, body, .fromMode(0o644));
+    if (result.stdout.len > 0) {
+        log.debug("ensure-tls stdout: {s}", .{std.mem.trim(u8, result.stdout, " \t\r\n")});
+    }
+    if (!result.term.success()) {
+        const err_text = if (result.stderr.len > 0) result.stderr else result.stdout;
+        log.err("tls: ensure-tls.sh failed: {s}", .{std.mem.trim(u8, err_text, " \t\r\n")});
+        return error.CertMintFailed;
+    }
 }
 
 fn createFileMode(path: []const u8, permissions: std.Io.File.Permissions) !std.Io.File {
@@ -188,22 +182,13 @@ fn createFileMode(path: []const u8, permissions: std.Io.File.Permissions) !std.I
     return std.Io.Dir.cwd().createFile(fsx.io, path, opts);
 }
 
-fn writePemFile(path: []const u8, pem: []const u8, permissions: std.Io.File.Permissions) !void {
-    const file = try createFileMode(path, permissions);
+fn writeHostnameFile(allocator: std.mem.Allocator, path: []const u8, hostname: []const u8) !void {
+    const body = try std.fmt.allocPrint(allocator, "{s}\n", .{hostname});
+    defer allocator.free(body);
+    const file = try createFileMode(path, .fromMode(0o644));
     defer fsx.closeFile(file);
-    try fsx.writeAll(file, pem);
+    try fsx.writeAll(file, body);
     fsx.syncFile(file);
-}
-
-fn writePemAtomic(allocator: std.mem.Allocator, final_path: []const u8, pem: []const u8, permissions: std.Io.File.Permissions) !void {
-    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{final_path});
-    defer allocator.free(tmp);
-    try writePemFile(tmp, pem, permissions);
-    fsx.rename(tmp, final_path) catch |err| {
-        fsx.deleteFile(tmp) catch {};
-        return err;
-    };
-    fsx.syncParent(final_path);
 }
 
 test "ensure mints ca and leaf" {
@@ -265,4 +250,54 @@ test "minted leaf verifies with openssl" {
     defer allocator.free(result.stderr);
     try std.testing.expect(result.term.success());
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "OK") != null);
+}
+
+test "hostname change regenerates leaf SAN" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    fsx.setIo(io);
+    fsx.setAllocator(allocator);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    const dir = path_buf[0..n];
+
+    var material = try ensure(allocator, io, dir);
+    const hostname = try allocator.dupe(u8, material.hostname);
+    defer allocator.free(hostname);
+    const leaf_crt_path = try allocator.dupe(u8, material.leaf_crt_path);
+    defer allocator.free(leaf_crt_path);
+    material.deinit();
+
+    const hostname_path = try std.fs.path.join(allocator, &.{ dir, hostname_name });
+    defer allocator.free(hostname_path);
+    try writeHostnameFile(allocator, hostname_path, "stale-host");
+
+    const leaf_before = try fsx.readFileAlloc(allocator, leaf_crt_path, 64 * 1024);
+    defer allocator.free(leaf_before);
+
+    var material2 = try ensure(allocator, io, dir);
+    defer material2.deinit();
+
+    const leaf_after = try fsx.readFileAlloc(allocator, leaf_crt_path, 64 * 1024);
+    defer allocator.free(leaf_after);
+    try std.testing.expect(!std.mem.eql(u8, leaf_before, leaf_after));
+
+    const expected_local = try std.fmt.allocPrint(allocator, "DNS:{s}.local", .{hostname});
+    defer allocator.free(expected_local);
+    const expected_host = try std.fmt.allocPrint(allocator, "DNS:{s}", .{hostname});
+    defer allocator.free(expected_host);
+
+    const text = try std.process.run(allocator, io, .{
+        .exe = .detect,
+        .argv = &.{ "openssl", "x509", "-in", leaf_crt_path, "-noout", "-text" },
+    });
+    defer allocator.free(text.stdout);
+    defer allocator.free(text.stderr);
+    try std.testing.expect(text.term.success());
+    try std.testing.expect(std.mem.indexOf(u8, text.stdout, expected_local) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.stdout, expected_host) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.stdout, "DNS:stale-host") == null);
 }

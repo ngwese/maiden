@@ -19,7 +19,7 @@ pub const Context = struct {
     auth: *tls_lib.config.CertKeyPair,
 };
 
-const SplicePair = struct {
+const ForwardPair = struct {
     io: Io,
     conn: *tls_lib.Connection,
     backend: *Io.net.Stream,
@@ -39,8 +39,13 @@ pub fn resolveSockPath(allocator: std.mem.Allocator) ![]u8 {
     return try std.fs.path.join(allocator, &.{ tmp, "maiden-https.sock" });
 }
 
-/// Bind a stream unix socket at `path`, chmod 0600, return the listening fd.
-/// Caller owns the fd (pass to httpz as `listen_fd`; do not close until shutdown).
+/// Create the private cleartext backend that TLS-terminated clients are forwarded onto.
+///
+/// Binds a stream unix socket at `path`, sets mode 0600 (device-local only), and
+/// returns the listening fd. The TLS front (`acceptLoop`) connects here after
+/// handshake; httpz serves HTTP on this fd via `listen_fd`. Caller owns the fd
+/// and must not close it until shutdown. The temporary `Server` from
+/// `UnixAddress.listen` is discarded without `deinit` so the fd stays open.
 pub fn bindPrivateListener(io: Io, path: []const u8) !std.posix.fd_t {
     if (std.fs.path.dirname(path)) |parent| {
         try fsx.makePath(parent);
@@ -58,6 +63,9 @@ pub fn bindPrivateListener(io: Io, path: []const u8) !std.posix.fd_t {
     return fd;
 }
 
+/// Restrict who can connect to the private HTTPS unix socket.
+/// Mode 0600 keeps the cleartext backend reachable only by the same uid
+/// (maiden / norns services), matching the systemd RuntimeDirectory layout.
 fn chmodPath(path: []const u8, mode: std.posix.mode_t) !void {
     var buf: [std.fs.max_path_bytes:0]u8 = undefined;
     if (path.len >= buf.len) return error.NameTooLong;
@@ -66,56 +74,131 @@ fn chmodPath(path: []const u8, mode: std.posix.mode_t) !void {
     if (std.c.chmod(&buf, mode) != 0) return error.AccessDenied;
 }
 
-/// Accept TLS clients on `ctx.listen_fd`, handshake, splice cleartext to `ctx.sock_path`.
+/// True when `fd` still refers to a socket.
+///
+/// Used before `acceptLoop` starts (and after mint/subprocess work) because the
+/// inherited `--tls-fd` can be closed or replaced by fd-table churn; calling
+/// accept on a non-socket must be a clean stop, not a Zig Io debug panic.
+fn fdIsSocket(fd: std.posix.fd_t) bool {
+    var st: std.posix.Stat = undefined;
+    if (std.posix.errno(std.posix.system.fstat(fd, &st)) != .SUCCESS) return false;
+    return std.posix.S.ISSOCK(st.mode);
+}
+
+/// Clear `O_NONBLOCK` on an accepted client fd.
+///
+/// On Darwin, accepted sockets inherit status flags from the listener. If the
+/// listener (or anything else) left `O_NONBLOCK` set, Zig's `Io.net` read path
+/// treats `EAGAIN` as a programmer bug and panics. tls.zig expects blocking
+/// reads during handshake/forward, so every accepted fd is forced blocking here.
+fn clearNonblock(fd: std.posix.fd_t) void {
+    const get_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+    if (std.posix.errno(get_rc) != .SUCCESS) return;
+    const flags: usize = @intCast(get_rc);
+    const o_nonblock: usize = if (@hasDecl(std.c, "O_NONBLOCK"))
+        @intCast(std.c.O_NONBLOCK)
+    else
+        0x4;
+    _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, flags & ~o_nonblock);
+}
+
+/// Accept TLS clients on `ctx.listen_fd`, handshake, forward cleartext to `ctx.sock_path`.
 /// Runs until canceled or the listen socket fails permanently.
 ///
-/// Connections are `Io.Group.async` tasks on the process Io pool (no OS thread per
-/// client), so accept/handshake/splice do not churn threads or jitter the scheduler
-/// for audio. Cancel of this loop cancels in-flight connection tasks.
+/// Fd handling:
+/// * Uses raw `accept`/`accept4` on the inherited systemd/test fd rather than
+///   `Io.net.Server.accept`, because Zig's threaded Io treats `NOTSOCK` as a
+///   programmer bug (debug panic) — wrong for a handed-off listen fd that may
+///   disappear at shutdown.
+/// * Keeps the listen socket blocking; `clearNonblock` is applied to each
+///   accepted client (see that helper) so Darwin flag inheritance cannot trip
+///   Io.net.
+/// * Sets `FD_CLOEXEC` on accepted clients where `accept4` is unavailable
+///   (macOS) so ensure-tls / other children never inherit live client sockets.
+/// * `ctx.listen_fd < 0` is the shutdown signal: server.zig closes the fd to
+///   unblock accept, then joins this thread.
+///
+/// Connections are `Io.Group.async` tasks on the process Io pool (no OS thread
+/// per client), so accept/handshake/forward do not churn threads or jitter the
+/// audio scheduler. Cancel of this loop cancels in-flight connection tasks.
 pub fn acceptLoop(ctx: *Context) void {
     const io = ctx.io;
     var group: Io.Group = .init;
     defer group.cancel(io);
 
-    var listener: Io.net.Server = .{
-        .socket = .{
-            .handle = ctx.listen_fd,
-            .address = .{ .ip4 = .unspecified(443) },
-        },
-        .options = acceptOptions(),
-    };
+    if (ctx.listen_fd < 0) {
+        log.err("tls: acceptLoop: invalid listen fd", .{});
+        return;
+    }
+    if (!fdIsSocket(ctx.listen_fd)) {
+        log.err("tls: acceptLoop: fd {d} is not a socket; stopping TLS listener", .{ctx.listen_fd});
+        return;
+    }
 
     while (true) {
-        const client = listener.accept(io) catch |err| switch (err) {
-            error.Canceled => return,
-            error.SocketNotListening => return,
-            else => {
-                log.warn("tls: accept: {s}", .{@errorName(err)});
-                continue;
+        io.checkCancel() catch return;
+        if (ctx.listen_fd < 0) return;
+
+        var storage: std.posix.sockaddr.storage = undefined;
+        var addr_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+        // Zig 0.17 has no std.posix.accept wrapper; call the libc/syscall layer
+        // directly so NOTSOCK is a recoverable log+return, not a debug panic.
+        // macOS has no accept4; Linux does. Match Zig std's have_accept4 gate.
+        const use_accept4 = builtin.os.tag == .linux;
+        const fd: std.posix.fd_t = blk: {
+            while (true) {
+                if (ctx.listen_fd < 0) return;
+                const rc = if (use_accept4)
+                    std.posix.system.accept4(ctx.listen_fd, @ptrCast(&storage), &addr_len, std.posix.SOCK.CLOEXEC)
+                else
+                    std.posix.system.accept(ctx.listen_fd, @ptrCast(&storage), &addr_len);
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => break :blk @intCast(rc),
+                    .INTR => continue,
+                    .AGAIN => {
+                        io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch return;
+                        continue;
+                    },
+                    .CONNABORTED => continue,
+                    .NOTSOCK, .INVAL, .BADF => |e| {
+                        log.err("tls: accept failed ({s}) on fd {d}; stopping TLS listener", .{ @tagName(e), ctx.listen_fd });
+                        return;
+                    },
+                    else => |e| {
+                        log.warn("tls: accept: {s}", .{@tagName(e)});
+                        io.sleep(Io.Duration.fromMilliseconds(50), .awake) catch return;
+                        continue;
+                    },
+                }
+            }
+        };
+        // accept4 already set CLOEXEC; plain accept on Darwin needs it explicitly.
+        if (!use_accept4) fsx.setCloexec(fd);
+        clearNonblock(fd);
+
+        const client: Io.net.Stream = .{
+            .socket = .{
+                .handle = fd,
+                .address = .{ .ip4 = .unspecified(0) },
             },
         };
-        const job = ctx.allocator.create(ConnJob) catch {
+        const conn = ctx.allocator.create(AcceptedConn) catch {
             client.close(io);
             log.warn("tls: out of memory for connection", .{});
             continue;
         };
-        job.* = .{
+        conn.* = .{
             .allocator = ctx.allocator,
             .io = io,
             .client = client,
             .sock_path = ctx.sock_path,
             .auth = ctx.auth,
         };
-        group.async(io, serveConn, .{job});
+        group.async(io, serveConn, .{conn});
     }
 }
 
-fn acceptOptions() Io.net.Server.AcceptOptions {
-    if (Io.net.Server.AcceptOptions == void) return {};
-    return .{ .mode = .stream, .protocol = null };
-}
-
-const ConnJob = struct {
+const AcceptedConn = struct {
     allocator: std.mem.Allocator,
     io: Io,
     client: Io.net.Stream,
@@ -123,31 +206,31 @@ const ConnJob = struct {
     auth: *tls_lib.config.CertKeyPair,
 };
 
-fn serveConn(job: *ConnJob) Io.Cancelable!void {
-    const io = job.io;
-    const allocator = job.allocator;
+fn serveConn(conn: *AcceptedConn) Io.Cancelable!void {
+    const io = conn.io;
+    const allocator = conn.allocator;
     defer {
-        job.client.close(io);
-        allocator.destroy(job);
+        conn.client.close(io);
+        allocator.destroy(conn);
     }
 
     var in_buf: [tls_lib.input_buffer_len]u8 = undefined;
     var out_buf: [tls_lib.output_buffer_len]u8 = undefined;
-    var tcp_r = job.client.reader(io, &in_buf);
-    var tcp_w = job.client.writer(io, &out_buf);
+    var tcp_r = conn.client.reader(io, &in_buf);
+    var tcp_w = conn.client.writer(io, &out_buf);
 
     var rng_src: std.Random.IoSource = .{ .io = io };
-    var conn = tls_lib.server(&tcp_r.interface, &tcp_w.interface, .{
+    var tls_conn = tls_lib.server(&tcp_r.interface, &tcp_w.interface, .{
         .rng = rng_src.interface(),
-        .auth = job.auth,
+        .auth = conn.auth,
         .now = Io.Clock.real.now(io),
     }) catch |err| {
         log.warn("tls: handshake: {s}", .{@errorName(err)});
         return;
     };
-    defer conn.close() catch {};
+    defer tls_conn.close() catch {};
 
-    const unix_addr = Io.net.UnixAddress.init(job.sock_path) catch |err| {
+    const unix_addr = Io.net.UnixAddress.init(conn.sock_path) catch |err| {
         log.warn("tls: backend path: {s}", .{@errorName(err)});
         return;
     };
@@ -157,22 +240,22 @@ fn serveConn(job: *ConnJob) Io.Cancelable!void {
     };
     defer backend.close(io);
 
-    try splice(io, &conn, &backend);
+    try forward(io, &tls_conn, &backend);
 }
 
 /// Bidirectional cleartext copy between TLS and the private unix socket.
 /// Both directions are Io async tasks so a blocked write does not stall the peer.
-fn splice(io: Io, conn: *tls_lib.Connection, backend: *Io.net.Stream) Io.Cancelable!void {
+fn forward(io: Io, conn: *tls_lib.Connection, backend: *Io.net.Stream) Io.Cancelable!void {
     var group: Io.Group = .init;
     defer group.cancel(io);
 
-    var pair: SplicePair = .{ .io = io, .conn = conn, .backend = backend };
-    group.async(io, copyTlsToBackend, .{&pair});
-    group.async(io, copyBackendToTls, .{&pair});
+    var pair: ForwardPair = .{ .io = io, .conn = conn, .backend = backend };
+    group.async(io, copyConnectionToBackend, .{&pair});
+    group.async(io, copyBackendToConnection, .{&pair});
     try group.await(io);
 }
 
-fn copyTlsToBackend(pair: *SplicePair) Io.Cancelable!void {
+fn copyConnectionToBackend(pair: *ForwardPair) Io.Cancelable!void {
     const io = pair.io;
     var plain_buf: [16 * 1024]u8 = undefined;
     var backend_w_buf: [16 * 1024]u8 = undefined;
@@ -189,7 +272,7 @@ fn copyTlsToBackend(pair: *SplicePair) Io.Cancelable!void {
     }
 }
 
-fn copyBackendToTls(pair: *SplicePair) Io.Cancelable!void {
+fn copyBackendToConnection(pair: *ForwardPair) Io.Cancelable!void {
     const io = pair.io;
     var plain_buf: [16 * 1024]u8 = undefined;
     var backend_r_buf: [16 * 1024]u8 = undefined;

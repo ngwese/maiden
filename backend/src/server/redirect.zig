@@ -155,6 +155,10 @@ test "isLoopbackAddress detects 127/8 and ::1" {
     try std.testing.expect(!isLoopbackAddress(lan));
     const loop6: std.Io.net.IpAddress = .{ .ip6 = .loopback(443) };
     try std.testing.expect(isLoopbackAddress(loop6));
+    // httpz maps AF_UNIX peers to unspecified IPv4; that must not look like loopback
+    // or the private HTTPS backend would inherit the cleartext loopback exemption.
+    const unix_peer: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) };
+    try std.testing.expect(!isLoopbackAddress(unix_peer));
 }
 
 test "redirectHost rejects foreign Host" {

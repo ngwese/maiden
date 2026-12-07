@@ -84,8 +84,31 @@ pub fn run(opts: Options) !void {
     };
     defer app.deinit();
 
-    const http_location = if (opts.fd > 0)
-        try std.fmt.allocPrint(opts.allocator, "fd {d}", .{opts.fd})
+    // Move listen sockets onto high CLOEXEC fds first, then scrub inherited junk.
+    // Scrubbing before adopt can invalidate the listen sockets on Darwin when
+    // closing related descriptors in a polluted IDE-inherited fd table.
+    const want_tls = opts.tls_fd > 0;
+    var http_fd: i32 = opts.fd;
+    if (http_fd > 0) http_fd = adoptListenFd(http_fd);
+    var tls_fd: i32 = opts.tls_fd;
+    if (tls_fd > 0) tls_fd = adoptListenFd(tls_fd);
+    // Only scrub after listen sockets have been moved off the low numbers.
+    // Closing a polluted IDE fd table while the listen sockets still sit on
+    // 3/4 has been observed to invalidate those descriptors on Darwin.
+    if ((http_fd <= 0 or http_fd >= 100) and (tls_fd <= 0 or tls_fd >= 100)) {
+        scrubInheritedFds(http_fd, tls_fd);
+    }
+    if (http_fd > 0 and !fdIsSocket(http_fd)) {
+        log.err("http listen fd {d} is not a socket after adopt", .{http_fd});
+        return error.HttpListenFdInvalid;
+    }
+    if (tls_fd > 0 and !fdIsSocket(tls_fd)) {
+        log.err("tls listen fd {d} is not a socket after adopt; disabling TLS", .{tls_fd});
+        tls_fd = 0;
+    }
+
+    const http_location = if (http_fd > 0)
+        try std.fmt.allocPrint(opts.allocator, "fd {d}", .{http_fd})
     else
         try std.fmt.allocPrint(opts.allocator, "port {d}", .{opts.port});
     defer opts.allocator.free(http_location);
@@ -96,7 +119,29 @@ pub fn run(opts: Options) !void {
     log.info("  data: {s}", .{opts.cfg.dust_path});
     log.info("   doc: {s}", .{opts.cfg.doc_path});
 
-    var tls_fd: i32 = opts.tls_fd;
+    app.cache.lock(io);
+    _ = app.cache.refresh(app.cfg) catch |err| blk: {
+        log.warn("initial catalog load: {s}", .{@errorName(err)});
+        break :blk false;
+    };
+    app.cache.unlock(io);
+
+    var bg = try io.concurrent(backgroundCatalogUpdate, .{&app});
+    defer bg.cancel(io);
+
+    // --- Public cleartext HTTP first ---
+    // Bring /api up before cold TLS mint so readiness probes (and the device)
+    // are not blocked on openssl. When --tls-fd is set, attach redirect now;
+    // https:// targets may fail until mint + front finish below.
+    var http_server = try buildHttpServer(
+        &app,
+        cleartextConfig(opts.port, http_fd),
+        if (want_tls) .https_redirect else .none,
+    );
+    defer http_server.deinit();
+    const http_thread = try http_server.listenInNewThread();
+    defer http_server.stop();
+
     var tls_material: ?tls.certs.Material = null;
     defer if (tls_material) |*m| m.deinit();
 
@@ -113,35 +158,32 @@ pub fn run(opts: Options) !void {
     var front_ctx: ?tls.front.Context = null;
 
     if (tls_fd > 0) {
-        fsx.setCloexec(@intCast(tls_fd));
         enableTls(opts, &app, &tls_fd, &tls_material, &https_sock_path, &https_listen_fd, &front_ctx);
     } else {
         log.info("   tls: off", .{});
     }
 
-    app.cache.lock(io);
-    _ = app.cache.refresh(app.cfg) catch |err| blk: {
-        log.warn("initial catalog load: {s}", .{@errorName(err)});
-        break :blk false;
-    };
-    app.cache.unlock(io);
-
-    var bg = try io.concurrent(backgroundCatalogUpdate, .{&app});
-    defer bg.cancel(io);
-
-    // --- Private HTTPS backend (unix) ---
-    // Only reached after tls/front.zig terminates TLS on --tls-fd and splices
-    // cleartext here. Same registerRoutes as the public server today (CA serve /
-    // auth gating land in later stages and will diverge). Never attaches the
-    // cleartext HTTPS-redirect middleware — peers here already spoke TLS.
-    // https_server must outlive the concurrent task that calls listen().
+    // --- Private HTTPS backend (unix) + public TLS front ---
+    // Use OS threads (not io.concurrent): httpz.listen joins forever and
+    // acceptLoop blocks in accept — either pins a Threaded-Io worker.
     var https_server_storage: ?HttpzServer = null;
     defer if (https_server_storage) |*s| s.deinit();
 
-    var https_fut: ?Io.Future(void) = null;
-    defer if (https_fut) |*f| f.cancel(io);
-    var front_fut: ?Io.Future(void) = null;
-    defer if (front_fut) |*f| f.cancel(io);
+    var https_thread: ?std.Thread = null;
+    defer if (https_thread) |t| {
+        if (https_server_storage) |*s| s.stop();
+        t.join();
+    };
+
+    var front_thread: ?std.Thread = null;
+    // Closing the TLS listen fd unblocks acceptLoop so the thread can exit.
+    defer if (front_thread) |t| {
+        if (front_ctx) |*ctx| {
+            _ = std.c.close(ctx.listen_fd);
+            ctx.listen_fd = -1;
+        }
+        t.join();
+    };
 
     const tls_active = front_ctx != null and https_listen_fd != null;
     if (tls_active) {
@@ -155,30 +197,50 @@ pub fn run(opts: Options) !void {
             .request = .{ .lazy_read_size = 64 * 1024, .max_multiform_count = 0 },
             .timeout = .{ .keepalive = 75 },
         }, .none);
-        https_fut = try io.concurrent(listenHttpz, .{&https_server_storage.?});
-        // Public TLS listener (port 443 / --tls-fd): accept + handshake only;
-        // HTTP routes are not handled here — bytes go to https_server above.
-        front_fut = try io.concurrent(tls.front.acceptLoop, .{&front_ctx.?});
+        https_thread = try https_server_storage.?.listenInNewThread();
+        front_thread = try std.Thread.spawn(.{}, tls.front.acceptLoop, .{&front_ctx.?});
     }
 
-    // --- Public cleartext HTTP server ---
-    // Port 80 / --fd / --port. Loopback peers keep cleartext; when TLS is up,
-    // non-loopback peers get a 301 to https (see redirect.zig). The CA path
-    // stays exempt so it can be served before the client trusts HTTPS.
-    var http_server = try buildHttpServer(
-        &app,
-        cleartextConfig(opts),
-        if (tls_active) .https_redirect else .none,
-    );
-    defer http_server.deinit();
-    try http_server.listen();
+    // Block until cleartext listen ends (process exit / stop).
+    http_thread.join();
+}
+
+/// Close stray inherited fds in a bounded range, keeping stdio and the listen
+/// sockets we are about to adopt. Caps at 4096 so a huge RLIMIT_NOFILE cannot
+/// stall startup.
+fn scrubInheritedFds(keep_a: i32, keep_b: i32) void {
+    var fd: i32 = 3;
+    while (fd < 4096) : (fd += 1) {
+        if (fd == keep_a or fd == keep_b) continue;
+        _ = std.c.close(fd);
+    }
+}
+
+/// Dup `fd` to a high CLOEXEC descriptor and close the original so later opens
+/// cannot reuse the systemd/test listen number. Falls back to CLOEXEC in place.
+fn adoptListenFd(fd: i32) i32 {
+    if (!fdIsSocket(fd)) return fd;
+    // Prefer >= 100 so low numbers stay free for pipes during ensure-tls.
+    const duped = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 100));
+    if (duped < 0) {
+        const plain = std.c.dup(fd);
+        if (plain < 0) {
+            fsx.setCloexec(@intCast(fd));
+            return fd;
+        }
+        fsx.setCloexec(@intCast(plain));
+        _ = std.c.close(fd);
+        return plain;
+    }
+    _ = std.c.close(fd);
+    return duped;
 }
 
 const HttpzServer = httpz.Server(*App);
 
-fn cleartextConfig(opts: Options) httpz.Config {
+fn cleartextConfig(port: u16, http_fd: i32) httpz.Config {
     var http_config: httpz.Config = .{
-        .address = .all(opts.port),
+        .address = .all(port),
         .workers = .{
             .count = 1,
             .max_conn = 64,
@@ -195,8 +257,8 @@ fn cleartextConfig(opts: Options) httpz.Config {
             .keepalive = 75,
         },
     };
-    if (opts.fd > 0) {
-        http_config.listen_fd = opts.fd;
+    if (http_fd > 0) {
+        http_config.listen_fd = http_fd;
     }
     return http_config;
 }
@@ -233,12 +295,6 @@ fn buildHttpServer(app: *App, http_config: httpz.Config, middleware_mode: Middle
     return server;
 }
 
-fn listenHttpz(server: *HttpzServer) void {
-    server.listen() catch |err| {
-        log.err("https backend listen: {s}", .{@errorName(err)});
-    };
-}
-
 /// Mint certs, bind the private unix listener, and fill `front_ctx`. On any
 /// failure, closes the 443 fd and leaves cleartext-only service running.
 fn enableTls(
@@ -251,11 +307,18 @@ fn enableTls(
     front_ctx: *?tls.front.Context,
 ) void {
     const io = opts.io;
-    const material = prepareTls(opts.allocator, io) catch |err| {
+    var material = prepareTls(opts.allocator, io) catch |err| {
         log.err("tls: disabled ({s})", .{@errorName(err)});
         disableTlsFd(tls_fd);
         return;
     };
+    // ensure-tls / openssl must not have clobbered the adopted listen fd.
+    if (!fdIsSocket(tls_fd.*)) {
+        log.err("tls: disabled (listen fd {d} lost during mint)", .{tls_fd.*});
+        tls_fd.* = 0;
+        material.deinit();
+        return;
+    }
     tls_material.* = material;
     app.ca_crt_path = material.ca_crt_path;
 
@@ -295,6 +358,12 @@ fn disableTlsFd(tls_fd: *i32) void {
         _ = std.c.close(@intCast(tls_fd.*));
         tls_fd.* = 0;
     }
+}
+
+fn fdIsSocket(fd: i32) bool {
+    var typ: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    return std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.TYPE, &typ, &len) == 0;
 }
 
 fn prepareTls(allocator: std.mem.Allocator, io: Io) !tls.certs.Material {

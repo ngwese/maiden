@@ -44,8 +44,9 @@ passes them as file descriptors 3 and 4. the unit starts the server with
 leaves TLS off.
 
 with `--tls-fd`, maiden mints an RSA 2048 device CA plus leaf under
-`$MAIDEN_TLS_DIR` or `$HOME/.local/share/maiden/tls` using OpenSSL via Zig 0.17
-Translate-C (`tls/openssl_shim.h` → `tls/mint.zig`, linked `libcrypto`), then
+`$MAIDEN_TLS_DIR` or `$HOME/.local/share/maiden/tls` by running the embedded
+`tls/ensure-tls.sh` helper against the `openssl` CLI (`OPENSSL=` overrides the
+binary; `MAIDEN_ENSURE_TLS=` can point at an external copy of the script), then
 terminates TLS 1.3 with [ianic/tls.zig](https://github.com/ianic/tls.zig) and
 splices cleartext to a mode-`0600` unix socket (`/run/norns/maiden-https.sock`,
 or `$MAIDEN_HTTPS_SOCK` / `$TMPDIR` on macOS) served by a second httpz instance.
@@ -61,10 +62,9 @@ stays on cleartext. `GET /.well-known/norns-ca.crt` returns the device CA PEM
 redirect. a `leaf.sha256` fingerprint file is written next to the certs for the
 norns system menu.
 
-native macOS builds pick up Homebrew `openssl@3`. cross builds need a target
-OpenSSL prefix: run `./scripts/fetch-arm-openssl.sh` once to unpack Debian
-Bullseye armhf and Trixie aarch64 trees under `vendor/openssl/`, then either
-pass `-Dopenssl-prefix=...` or rely on those vendor paths being auto-detected.
+the host needs an `openssl` binary on `PATH` at runtime (norns image and
+Homebrew `openssl@3` both work). there is no link-time OpenSSL / Translate-C
+dependency.
 
 built-in TUI REPL (replaces the external `maiden-repl` binary). Websocket
 endpoints are loaded from `{--api}/maiden/repl-endpoints.json` (`maiden_app_location`
@@ -77,6 +77,19 @@ is replaced with the API host):
 ```
 
 ## testing
+
+unit tests (includes hostname→leaf SAN regeneration and loopback/peer helpers):
+
+```bash
+zig build test
+```
+
+stage 2 peer / redirect smoke (needs a non-loopback IPv4 on the host):
+
+```bash
+zig build
+python3 scripts/test_tls_peer.py
+```
 
 point the api test suite at a running server:
 
