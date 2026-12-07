@@ -53,6 +53,11 @@ that private backend is not treated as loopback. a hostname change regenerates
 only the leaf. a failed mint or listen closes the 443 fd instead of serving
 cleartext on it.
 
+when TLS is active, the cleartext listener redirects non-loopback peers with
+`301` to `https://` (Host allowed only for this device's hostname,
+`hostname.local`, or a local interface IP; otherwise `hostname.local`). loopback
+and `/.well-known/norns-ca.crt` stay on cleartext.
+
 native macOS builds pick up Homebrew `openssl@3`. cross builds need a target
 OpenSSL prefix: run `./scripts/fetch-arm-openssl.sh` once to unpack Debian
 Bullseye armhf and Trixie aarch64 trees under `vendor/openssl/`, then either

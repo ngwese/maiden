@@ -7,6 +7,7 @@ const catalog = @import("../catalog.zig");
 const fsx = @import("../common/fsx.zig");
 const tls = @import("../tls.zig");
 const respond = @import("respond.zig");
+const redirect = @import("redirect.zig");
 const static = @import("static.zig");
 const handlers = @import("handlers.zig");
 
@@ -128,8 +129,9 @@ pub fn run(opts: Options) !void {
 
     // --- Private HTTPS backend (unix) ---
     // Only reached after tls/front.zig terminates TLS on --tls-fd and splices
-    // cleartext here. Same App + registerRoutes as the public server today
-    // (redirect / CA / auth gating land in later stages and will diverge).
+    // cleartext here. Same registerRoutes as the public server today (CA serve /
+    // auth gating land in later stages and will diverge). Never attaches the
+    // cleartext HTTPS-redirect middleware — peers here already spoke TLS.
     // https_server must outlive the concurrent task that calls listen().
     var https_server_storage: ?HttpzServer = null;
     defer if (https_server_storage) |*s| s.deinit();
@@ -139,7 +141,8 @@ pub fn run(opts: Options) !void {
     var front_fut: ?Io.Future(void) = null;
     defer if (front_fut) |*f| f.cancel(io);
 
-    if (front_ctx != null and https_listen_fd != null) {
+    const tls_active = front_ctx != null and https_listen_fd != null;
+    if (tls_active) {
         // listen_fd is already a bound unix socket. Do not pass `.unix` here:
         // httpz Config.Address.toPosix deletes that path before listen.
         https_server_storage = try buildHttpServer(&app, .{
@@ -149,7 +152,7 @@ pub fn run(opts: Options) !void {
             .thread_pool = .{ .count = 4 },
             .request = .{ .lazy_read_size = 64 * 1024, .max_multiform_count = 0 },
             .timeout = .{ .keepalive = 75 },
-        });
+        }, .none);
         https_fut = try io.concurrent(listenHttpz, .{&https_server_storage.?});
         // Public TLS listener (port 443 / --tls-fd): accept + handshake only;
         // HTTP routes are not handled here — bytes go to https_server above.
@@ -157,9 +160,14 @@ pub fn run(opts: Options) !void {
     }
 
     // --- Public cleartext HTTP server ---
-    // Port 80 / --fd / --port. Serves the same registerRoutes table. Later:
-    // non-loopback peers redirect to https; loopback stays on this instance.
-    var http_server = try buildHttpServer(&app, cleartextConfig(opts));
+    // Port 80 / --fd / --port. Loopback peers keep cleartext; when TLS is up,
+    // non-loopback peers get a 301 to https (see redirect.zig). The CA path
+    // stays exempt so in can served before the client trusts HTTPS.
+    var http_server = try buildHttpServer(
+        &app,
+        cleartextConfig(opts),
+        if (tls_active) .https_redirect else .none,
+    );
     defer http_server.deinit();
     try http_server.listen();
 }
@@ -191,13 +199,34 @@ fn cleartextConfig(opts: Options) httpz.Config {
     return http_config;
 }
 
+const MiddlewareMode = enum {
+    none,
+    /// Attach HttpsRedirect for non-loopback cleartext clients.
+    https_redirect,
+};
+
 /// Build an httpz server with the shared `registerRoutes` table.
 /// Used for both the public cleartext listener and the private TLS-backend unix listener.
-fn buildHttpServer(app: *App, http_config: httpz.Config) !HttpzServer {
+fn buildHttpServer(app: *App, http_config: httpz.Config, middleware_mode: MiddlewareMode) !HttpzServer {
     var server = try HttpzServer.init(app.io, app.allocator, http_config, app);
     errdefer server.deinit();
+
     const date_mw = try server.middleware(respond.DateHeader, .{ .io = app.io });
-    const router = try server.router(.{ .middlewares = &.{date_mw} });
+    var mws: []const httpz.Middleware(*App) = &.{date_mw};
+    if (middleware_mode == .https_redirect) {
+        const identity = try redirect.captureDeviceIdentity(server.arena);
+        const redirect_mw = try server.middleware(redirect.HttpsRedirect, .{
+            .hostname = identity.hostname,
+            .local_ips = identity.local_ips,
+        });
+        const owned = try server.arena.alloc(httpz.Middleware(*App), 2);
+        owned[0] = date_mw;
+        owned[1] = redirect_mw;
+        mws = owned;
+        log.info("  http: redirect non-loopback to https (host {s}.local)", .{identity.hostname});
+    }
+
+    const router = try server.router(.{ .middlewares = mws });
     registerRoutes(router);
     return server;
 }
