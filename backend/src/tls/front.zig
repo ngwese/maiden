@@ -80,9 +80,9 @@ fn chmodPath(path: []const u8, mode: std.posix.mode_t) !void {
 /// inherited `--tls-fd` can be closed or replaced by fd-table churn; calling
 /// accept on a non-socket must be a clean stop, not a Zig Io debug panic.
 fn fdIsSocket(fd: std.posix.fd_t) bool {
-    var st: std.posix.Stat = undefined;
-    if (std.posix.errno(std.posix.system.fstat(fd, &st)) != .SUCCESS) return false;
-    return std.posix.S.ISSOCK(st.mode);
+    var typ: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    return std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.TYPE, &typ, &len) == 0;
 }
 
 /// Clear `O_NONBLOCK` on an accepted client fd.
